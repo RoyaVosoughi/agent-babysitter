@@ -1,5 +1,7 @@
 # Agent Babysitter
 
+**English** | [فارسی](README.fa.md)
+
 Give Claude Code a long task, then walk away. Agent Babysitter:
 
 - **keeps your Windows PC awake** only while an agent is working, then lets it sleep normally again
@@ -34,6 +36,8 @@ Give Claude Code a long task, then walk away. Agent Babysitter:
    - runs the checklist
 4. On your phone, open **ntfy**, tap **+**, and subscribe to the topic name the installer shows.
 5. Open a **new** Claude Code session.
+
+For the Persian version, double-click **`install-fa.bat`** instead. It opens an installer window in Persian.
 
 To remove it, double-click **`uninstall.bat`**.
 
@@ -129,6 +133,16 @@ If Claude Code closes in the middle of a task, the babysitter restarts that sess
 
 Auto-resume is off by default because it would also restart a task you closed on purpose mid-way.
 
+## Language
+
+The tray menu, the windows and the phone alerts are available in English and Persian (فارسی). Right-click the tray icon and choose **Language**, or run:
+
+```powershell
+python babysitter.py set language fa   # or: en
+```
+
+Text in the terminal is always in English, because Windows terminals don't show right-to-left text properly.
+
 ## Settings
 
 ```powershell
@@ -156,4 +170,5 @@ Files are in `~\.agent-babysitter\`: `config.json`, `babysitter.log`.
 - [x] Status button on phone
 - [x] Crash detection + optional auto-resume, internet-drop alert
 - [x] Tray icon, installer, pre-departure check
+- [x] Persian version
 - [ ] Ideas: single `.exe` (no Python needed), support for other agents (Cursor, Codex), Mac version

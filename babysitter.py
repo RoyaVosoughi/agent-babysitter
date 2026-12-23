@@ -29,6 +29,7 @@ Commands
   python babysitter.py allow-sleep       turn that off again
   python babysitter.py away on|off       "I'm out": stay awake and accept work from your phone
   python babysitter.py autostart on|off  run in the tray whenever Windows starts
+  python babysitter.py setup [--language fa]  graphical installer (English or Persian)
   python babysitter.py install-hooks     connect to Claude Code and Antigravity
   python babysitter.py uninstall-hooks   remove them again
   python babysitter.py run [--watch X]   run in the foreground (e.g. --watch ollama.exe)
@@ -49,9 +50,12 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 from ctypes import wintypes
 from datetime import datetime
 from pathlib import Path
+
+VERSION = "0.2.0"
 
 HOME = Path(os.environ.get("AGENT_BABYSITTER_HOME", Path.home() / ".agent-babysitter"))
 SESSIONS = HOME / "sessions"
@@ -71,6 +75,7 @@ ACTIVITY_START_SECONDS = 60  # CPU/network must stay busy this long to count
 OFFLINE_ALERT_SECONDS = 60  # report internet outages at least this long
 
 DEFAULT_CONFIG = {
+    "language": "en",               # "en" or "fa" (Persian): tray, windows and phone alerts
     "ntfy_server": "https://ntfy.sh",
     "ntfy_topic": "",               # empty = phone alerts off
     "notify_after_minutes": 5,      # only announce "finished" for tasks at least this long
@@ -96,6 +101,225 @@ SCRIPT = Path(__file__).resolve()
 APP_SCRIPT = HOME / "app" / "babysitter.py"
 HOOK_MARKER = "babysitter.py"
 
+# --------------------------------------------------------------------------- language
+# Everything shown in the tray, in windows and on the phone goes through t(). The terminal
+# stays in English, because Windows terminals can't show right-to-left text properly.
+
+LANGUAGES = {"en": "English", "fa": "فارسی"}
+
+PERSIAN = {
+    # tray icon
+    "Can I leave now?": "الان می‌توانم بروم؟",
+    "Status": "وضعیت",
+    "I'm away - choose a project...": "بیرون هستم - انتخاب پروژه...",
+    "Turn OFF away mode": "خاموش کردن حالت بیرون",
+    "Keep awake now": "بیدار نگه داشتن کامپیوتر",
+    "Allow sleep (pause)": "اجازهٔ خواب (توقف موقت)",
+    "Open log": "باز کردن گزارش برنامه",
+    "Quit": "خروج",
+    "starting": "در حال شروع",
+    "idle": "بیکار",
+    "paused - PC may sleep": "توقف موقت - کامپیوتر ممکن است بخوابد",
+    "keeping PC awake ({what})": "کامپیوتر بیدار می‌ماند ({what})",
+    "away mode": "حالت بیرون",
+    "switched on by you": "روشن‌شده توسط شما",
+    "computer activity": "فعالیت کامپیوتر",
+
+    # durations and the status report
+    "{n} s": "{n} ثانیه",
+    "{n} min": "{n} دقیقه",
+    "{h} h {m} min": "{h} ساعت و {m} دقیقه",
+    "{project}: working {time}, {steps} steps": "{project}: {time} است که کار می‌کند، {steps} مرحله",
+    ". Last step {time} ago: {step}": ". آخرین مرحله {time} پیش: {step}",
+    "No agents working right now.": "الان هیچ ایجنتی کار نمی‌کند.",
+    "Keep-awake is PAUSED from the tray icon.": "بیدار نگه داشتن کامپیوتر موقتاً متوقف شده است.",
+    "Power: plugged in, {percent}%": "برق: وصل به شارژر، {percent}٪",
+    "Power: on battery, {percent}%": "برق: روی باتری، {percent}٪",
+
+    # phone alerts
+    "Agent status": "وضعیت ایجنت‌ها",
+    "Unknown command": "دستور ناشناخته",
+    'Send "status" to see what your agents are doing.':
+        "برای دیدن کار ایجنت‌ها، کلمهٔ «وضعیت» را بفرستید.",
+    "Claude finished": "کار Claude تمام شد",
+    "Antigravity finished": "کار Antigravity تمام شد",
+    "{project}: task finished after {time}.": "{project}: کار بعد از {time} تمام شد.",
+    "Claude needs you": "Claude منتظر شماست",
+    "Claude needs your attention.": "Claude به توجه شما نیاز دارد.",
+    "Claude needs your permission": "Claude به اجازهٔ شما نیاز دارد",
+    "Claude needs your permission to use {tool}": "Claude برای استفاده از {tool} اجازهٔ شما را می‌خواهد",
+    "{agent} may be stuck": "شاید {agent} گیر کرده باشد",
+    "{project}: no activity for {time}. It may be stuck or waiting for you.":
+        "{project}: {time} است که هیچ فعالیتی ندارد. شاید گیر کرده یا منتظر شماست.",
+    "Internet was down": "اینترنت قطع شده بود",
+    "No internet for {time} (from {clock}). Claude may have stopped with a connection error - tap Status.":
+        "اینترنت به مدت {time} قطع بود (از ساعت {clock}). شاید Claude با خطای اتصال متوقف شده باشد. "
+        "دکمهٔ «وضعیت» را بزنید.",
+    "Laptop unplugged": "لپ‌تاپ از برق جدا شد",
+    "An agent is working but the laptop is on battery ({percent}%).":
+        "یک ایجنت در حال کار است ولی لپ‌تاپ روی باتری است ({percent}٪).",
+    "Battery low": "باتری کم است",
+    "Battery at {percent}% while an agent is working.": "باتری {percent}٪ است و یک ایجنت در حال کار است.",
+    "Antigravity stopped with an error": "کار Antigravity با خطا متوقف شد",
+    "unknown error": "خطای ناشناخته",
+    "Resumed run ended": "اجرای ازسرگرفته‌شده تمام شد",
+    "{project}: the resumed Claude run has ended. Check the result when you're back.":
+        "{project}: اجرای دوبارهٔ Claude تمام شد. وقتی برگشتید نتیجه را ببینید.",
+    "Claude crashed - resumed": "Claude بسته شد و دوباره شروع شد",
+    "{project}: Claude closed in the middle of the task, so I restarted it to continue. "
+    "It can only use tools you already allowed.":
+        "{project}: برنامهٔ Claude وسط کار بسته شد و برای ادامهٔ کار دوباره اجرا شد. "
+        "فقط از ابزارهایی استفاده می‌کند که قبلاً اجازه داده‌اید.",
+    "Claude stopped unexpectedly": "Claude ناگهان متوقف شد",
+    "{project}: Claude closed in the middle of the task.": "{project}: برنامهٔ Claude وسط کار بسته شد.",
+    "(Auto-resume is off.)": "(ادامهٔ خودکار خاموش است.)",
+    "Remote Control closed": "پنجرهٔ Remote Control بسته شد",
+    "{name}: the window closed right away. Check it on the laptop.":
+        "{name}: پنجره بلافاصله بسته شد. آن را روی لپ‌تاپ بررسی کنید.",
+    "Away mode on": "حالت بیرون روشن شد",
+    "In the Claude app, open Code. Ready for: {name}":
+        "در برنامهٔ Claude روی گوشی، بخش Code را باز کنید. پروژهٔ آماده: {name}",
+    "Agent Babysitter test": "آزمایش Agent Babysitter",
+    "If you can read this, phone alerts work!": "اگر این پیام را می‌بینید، هشدارهای گوشی کار می‌کنند!",
+
+    # "I'm away" window
+    "Agent Babysitter - I'm away": "Agent Babysitter - بیرون هستم",
+    "Which project do you want to work on from your phone?": "می‌خواهید با گوشی روی کدام پروژه کار کنید؟",
+    "A black window will open. If it asks a question, type y and press Enter.":
+        "یک پنجرهٔ سیاه باز می‌شود. اگر سؤالی پرسید، حرف y را تایپ کنید و Enter را بزنید.",
+    "Claude Code wasn't found.": "برنامهٔ Claude Code پیدا نشد.",
+    "Choose a project folder": "پوشهٔ پروژه را انتخاب کنید",
+    "Start": "شروع",
+    "Other folder...": "پوشهٔ دیگر...",
+    "Cancel": "انصراف",
+
+    # "Can I leave now?" window
+    "Checking...": "در حال بررسی...",
+    "Not yet: 1 thing to fix": "هنوز نه: ۱ مورد باید درست شود",
+    "Not yet: {n} things to fix": "هنوز نه: {n} مورد باید درست شود",
+    "Yes, you can leave": "بله، می‌توانید بروید",
+    "Ready: start your task": "آماده است: کارتان را شروع کنید",
+    "This checks for common problems. Claude may still stop to ask you a question.":
+        "این پنجره مشکلات رایج را بررسی می‌کند. باز هم ممکن است Claude برای پرسیدن سؤال متوقف شود.",
+    "Check again": "بررسی دوباره",
+    "Close": "بستن",
+    "The check itself failed": "خودِ بررسی با خطا روبه‌رو شد",
+    "See {file}": "این فایل را ببینید: {file}",
+    "This computer has no battery to run out": "این کامپیوتر باتری ندارد که تمام شود",
+    "The charger is connected (battery {percent}%)": "شارژر وصل است (باتری {percent}٪)",
+    "The charger is not connected (battery {percent}%)": "شارژر وصل نیست (باتری {percent}٪)",
+    "Plug in the charger.": "شارژر را وصل کنید.",
+    "Closing the lid won't stop the work (while plugged in)":
+        "بستن درِ لپ‌تاپ کار را متوقف نمی‌کند (وقتی شارژر وصل است)",
+    "Closing the lid will make the laptop sleep": "با بستن در، لپ‌تاپ به خواب می‌رود",
+    "Closing the lid will make the laptop hibernate": "با بستن در، لپ‌تاپ به خواب عمیق (Hibernate) می‌رود",
+    "Closing the lid will make the laptop shut down": "با بستن در، لپ‌تاپ خاموش می‌شود",
+    "Closing the lid will probably make the laptop sleep": "با بستن در، لپ‌تاپ احتمالاً به خواب می‌رود",
+    "Change this setting with: python babysitter.py check --fix-lid":
+        "برای تغییر این تنظیم، دکمهٔ «درستش کن» را بزنید.",
+    "Fix it": "درستش کن",
+    "The internet works": "اینترنت وصل است",
+    "The internet or the alert service can't be reached": "اینترنت یا سرویس هشدار در دسترس نیست",
+    "Check your Wi-Fi.": "وای‌فای را بررسی کنید.",
+    "Open Wi-Fi settings": "تنظیمات وای‌فای",
+    "Windows is waiting to restart": "ویندوز منتظر راه‌اندازی دوباره (Restart) است",
+    "Save your work and restart before you start a long task.":
+        "کارهایتان را ذخیره کنید و قبل از شروع یک کار طولانی، ویندوز را Restart کنید.",
+    "Open Windows Update": "باز کردن Windows Update",
+    "Windows is not waiting to restart": "ویندوز منتظر راه‌اندازی دوباره نیست",
+    "Babysitter is connected to Claude Code": "برنامه به Claude Code وصل است",
+    "Babysitter is not connected to Claude Code": "برنامه به Claude Code وصل نیست",
+    "Run: python babysitter.py install-hooks  (then open a NEW Claude Code session)":
+        "فایل install-fa.bat را دوباره اجرا کنید و بعد یک گفتگوی جدید در Claude Code باز کنید.",
+    "Babysitter is connected to Antigravity's own agent": "برنامه به ایجنت خودِ Antigravity وصل است",
+    "Babysitter is not connected to Antigravity's own agent": "برنامه به ایجنت خودِ Antigravity وصل نیست",
+    "Only needed if you use it. Run: python babysitter.py install-hooks":
+        "فقط اگر از آن استفاده می‌کنید لازم است. فایل install-fa.bat را دوباره اجرا کنید.",
+    "Keeping the PC awake is paused": "بیدار نگه داشتن کامپیوتر موقتاً متوقف شده است",
+    'Right-click the tray icon and untick "Allow sleep (pause)".':
+        "روی آیکون برنامه کنار ساعت راست‌کلیک کنید و تیک «اجازهٔ خواب (توقف موقت)» را بردارید.",
+    "{project}: Claude asked for your permission": "{project}: برنامهٔ Claude از شما اجازه خواسته است",
+    "Answer it before you go. Already answered? Then this disappears after the step ends.":
+        "قبل از رفتن به آن جواب بدهید. اگر جواب داده‌اید، این پیام بعد از پایان همان مرحله پاک می‌شود.",
+    "No agent is working right now": "الان هیچ ایجنتی کار نمی‌کند",
+    "Start your task first, then check again.": "اول کارتان را شروع کنید، بعد دوباره بررسی کنید.",
+    "Working now: {projects}": "در حال کار: {projects}",
+    "An agent is working, but Babysitter is not running": "یک ایجنت کار می‌کند، ولی این برنامه روشن نیست",
+    "The PC may sleep. Click Start.": "ممکن است کامپیوتر بخوابد. دکمهٔ «شروع» را بزنید.",
+    "Phone alerts are on": "هشدارهای گوشی روشن است",
+    "Phone alerts are off": "هشدارهای گوشی خاموش است",
+    "You won't get a message if the work stops. Run: python babysitter.py setup-phone":
+        "اگر کار متوقف شود پیامی نمی‌گیرید. برای روشن کردن، فایل install-fa.bat را دوباره اجرا کنید.",
+
+    # setup window
+    "Agent Babysitter - Install": "نصب Agent Babysitter",
+    "Installing...": "در حال نصب...",
+    "Installed": "نصب شد",
+    "Installation failed": "نصب انجام نشد",
+    "Tray icon": "آیکون کنار ساعت",
+    "Could not install the tray icon. Everything else still works.":
+        "آیکون کنار ساعت نصب نشد. بقیهٔ برنامه بدون آن هم کار می‌کند.",
+    "Connection to Claude Code": "اتصال به Claude Code",
+    "Phone alerts": "هشدارهای گوشی",
+    "Now connect your phone:": "حالا گوشی خود را وصل کنید:",
+    "1. Install the free ntfy app on your phone (Google Play or App Store).":
+        "۱. برنامهٔ رایگان ntfy را روی گوشی نصب کنید (از Google Play یا App Store).",
+    "2. In the app, tap + and enter exactly this name:":
+        "۲. در برنامه، دکمهٔ + را بزنید و دقیقاً این نام را وارد کنید:",
+    "3. Then click the test button. A message should arrive on your phone.":
+        "۳. بعد دکمهٔ آزمایش را بزنید. باید یک پیام روی گوشی شما بیاید.",
+    "Keep this name private. Anyone who knows it can read your alerts.":
+        "این نام را به کسی ندهید. هر کس آن را بداند می‌تواند هشدارهای شما را بخواند.",
+    "Copy": "کپی",
+    "Send a test alert": "ارسال پیام آزمایشی",
+    "Sent! Check your phone.": "فرستاده شد! گوشی را نگاه کنید.",
+    "Sending failed. Check your internet connection.": "ارسال نشد. اتصال اینترنت را بررسی کنید.",
+    "Last step: open a NEW Claude Code session.": "قدم آخر: یک گفتگوی جدید در Claude Code باز کنید.",
+}
+
+terminal_only = False  # set by commands whose translated text would end up in the terminal
+
+
+def language() -> str:
+    code = load_config().get("language")
+    return code if code in LANGUAGES and not terminal_only else "en"
+
+
+def persian_digits(text: str) -> str:
+    return text.translate(str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹"))
+
+
+def t(text: str, **values) -> str:
+    """Translate `text` into the chosen language, then fill in its {placeholders}."""
+    if language() == "fa":
+        text = PERSIAN.get(text, text)
+        values = {k: persian_digits(str(v)) if isinstance(v, int) else v for k, v in values.items()}
+    return text.format(**values) if values else text
+
+
+def rtl(text: str) -> str:
+    """Mark each line as right-to-left, so mixed Persian and English keeps its order."""
+    if language() != "fa":
+        return text
+    return "\n".join(f"\u202b{line}\u202c" for line in text.split("\n"))
+
+
+def rtl_wrap(text: str, font: tuple, width: int) -> str:
+    """Like rtl(), but breaks long lines first: Tk's own wrapping would lose the direction."""
+    if language() != "fa":
+        return text
+    from tkinter.font import Font
+    measure = Font(font=font).measure
+    lines = [""]
+    for word in text.split():
+        longer = f"{lines[-1]} {word}".strip()
+        if lines[-1] and measure(longer) > width:
+            lines.append(word)
+        else:
+            lines[-1] = longer
+    return rtl("\n".join(lines))
+
+
 # --------------------------------------------------------------------------- Windows API
 
 k32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -107,6 +331,8 @@ k32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wint
                                            ctypes.POINTER(wintypes.DWORD)]
 k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
 k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+k32.LocalFree.argtypes = [ctypes.c_void_p]
+k32.LocalFree.restype = ctypes.c_void_p
 k32.SetThreadExecutionState.restype = wintypes.DWORD
 k32.SetThreadExecutionState.argtypes = [wintypes.DWORD]
 
@@ -399,8 +625,8 @@ def tend_away(away: dict, online: bool) -> None:
         name = Path(folder).name
         if time.time() - server.get("started", 0) < 180:
             server["failed"] = True
-            notify("Remote Control closed",
-                   f"{name}: the window closed right away. Check it on the laptop.",
+            notify(t("Remote Control closed"),
+                   t("{name}: the window closed right away. Check it on the laptop.", name=name),
                    high=True, tags=["x"])
         else:
             server.update(pid=start_server(exe, folder), started=time.time())
@@ -419,7 +645,8 @@ def away_on(folder: str) -> str:
     name = Path(folder).name
     save_away({"since": time.time(),
                "servers": {folder: {"pid": start_server(exe, folder), "started": time.time()}}})
-    notify("Away mode on", f"In the Claude app, open Code. Ready for: {name}", tags=["house"])
+    notify(t("Away mode on"), t("In the Claude app, open Code. Ready for: {name}", name=name),
+           tags=["house"])
     return f"Away mode is on for {name}. If its window asks a question, type y and press Enter."
 
 
@@ -440,9 +667,9 @@ def pick_project() -> None:
 
     folders = recent_projects()
     root = tk.Tk()
-    root.title("Agent Babysitter - I'm away")
+    root.title(t("Agent Babysitter - I'm away"))
     root.attributes("-topmost", True)
-    tk.Label(root, text="Which project do you want to work on from your phone?",
+    tk.Label(root, text=rtl(t("Which project do you want to work on from your phone?")),
              padx=16, pady=10).pack()
     box = tk.Listbox(root, width=50, height=max(4, len(folders)), exportselection=False)
     for folder in folders:
@@ -450,7 +677,7 @@ def pick_project() -> None:
     if folders:
         box.selection_set(0)
     box.pack(padx=16)
-    tk.Label(root, text="A black window will open. If it asks a question, type y and press Enter.",
+    tk.Label(root, text=rtl(t("A black window will open. If it asks a question, type y and press Enter.")),
              padx=16, pady=8).pack()
 
     def start(folder: str) -> None:
@@ -460,22 +687,23 @@ def pick_project() -> None:
         if load_away():
             start_background()
         else:
-            messagebox.showerror("Agent Babysitter", message)
+            messagebox.showerror("Agent Babysitter", rtl(t(message)))
 
     def start_selected(event=None) -> None:
         if box.curselection():
             start(folders[box.curselection()[0]])
 
     def other_folder() -> None:
-        folder = filedialog.askdirectory(parent=root, title="Choose a project folder")
+        folder = filedialog.askdirectory(parent=root, title=t("Choose a project folder"))
         if folder:
             start(str(Path(folder)))
 
     buttons = tk.Frame(root, pady=10)
     buttons.pack()
-    for text, action in (("Start", start_selected), ("Other folder...", other_folder),
-                         ("Cancel", root.destroy)):
-        tk.Button(buttons, text=text, width=14, command=action).pack(side="left", padx=4)
+    for text, action in ((t("Start"), start_selected), (t("Other folder..."), other_folder),
+                         (t("Cancel"), root.destroy)):
+        tk.Button(buttons, text=rtl(text), width=14, command=action).pack(
+            side="right" if language() == "fa" else "left", padx=4)
     box.bind("<Double-Button-1>", start_selected)
     root.bind("<Return>", start_selected)
     root.focus_force()
@@ -487,13 +715,18 @@ LID_GUIDS = ("4f971e89-eebd-4455-a8de-9e59040e7347", "5ca83367-6e45-459f-a27b-47
 
 def lid_action_plugged_in() -> int | None:
     """What closing the lid does while plugged in: 0 nothing, 1 sleep, 2 hibernate, 3 shut down."""
-    try:
-        out = subprocess.run(["powercfg", "/qh", "SCHEME_CURRENT", *LID_GUIDS], capture_output=True,
-                             text=True, creationflags=subprocess.CREATE_NO_WINDOW).stdout
-    except OSError:
+    # Asks Windows directly: the text printed by powercfg depends on the Windows language.
+    powrprof = ctypes.WinDLL("powrprof")
+    group, setting = (ctypes.create_string_buffer(uuid.UUID(g).bytes_le, 16) for g in LID_GUIDS)
+    scheme = ctypes.c_void_p()
+    if powrprof.PowerGetActiveScheme(None, ctypes.byref(scheme)):
         return None
-    m = re.search(r"AC Power Setting Index:\s*0x([0-9a-fA-F]+)", out)
-    return int(m.group(1), 16) if m else None
+    try:
+        value = wintypes.DWORD()
+        failed = powrprof.PowerReadACValueIndex(None, scheme, group, setting, ctypes.byref(value))
+        return None if failed else value.value
+    finally:
+        k32.LocalFree(scheme)
 
 
 # --------------------------------------------------------------------------- utils
@@ -559,11 +792,11 @@ def active_sessions() -> list[dict]:
 
 def format_duration(seconds: float) -> str:
     if seconds < 60:
-        return f"{max(0, int(seconds))} s"
+        return t("{n} s", n=max(0, int(seconds)))
     minutes = int(seconds // 60)
     if minutes < 60:
-        return f"{minutes} min"
-    return f"{minutes // 60} h {minutes % 60} min"
+        return t("{n} min", n=minutes)
+    return t("{h} h {m} min", h=minutes // 60, m=minutes % 60)
 
 
 # --------------------------------------------------------------------------- settings
@@ -585,6 +818,8 @@ def save_config(cfg: dict) -> None:
 def set_setting(key: str, value: str) -> None:
     if key not in DEFAULT_CONFIG:
         sys.exit(f"Unknown setting '{key}'. Settings: {', '.join(DEFAULT_CONFIG)}")
+    if key == "language" and value not in LANGUAGES:
+        sys.exit(f"Unknown language '{value}'. Languages: {', '.join(LANGUAGES)}")
     default = DEFAULT_CONFIG[key]
     try:
         if isinstance(default, bool):
@@ -618,6 +853,9 @@ def notify(title: str, message: str, high: bool = False, tags: list[str] | None 
     topic = cfg.get("ntfy_topic")
     if not topic:
         return False
+    if language() == "fa":  # an invisible mark, so phones show each line right-to-left
+        title, message = ("\n".join("\u200f" + line for line in text.split("\n"))
+                          for text in (title, message))
     server = cfg["ntfy_server"].rstrip("/")
     payload = {
         "topic": topic, "title": title, "message": message,
@@ -627,7 +865,7 @@ def notify(title: str, message: str, high: bool = False, tags: list[str] | None 
         # Tapping "Status" on the phone posts "status" to the command topic;
         # the babysitter sees it and replies with a progress report.
         payload["actions"] = [{
-            "action": "http", "label": "Status", "url": f"{server}/{command_topic(cfg)}",
+            "action": "http", "label": t("Status"), "url": f"{server}/{command_topic(cfg)}",
             "method": "POST", "body": "status", "clear": False,
         }]
     req = urllib.request.Request(
@@ -664,20 +902,27 @@ def status_report(sessions: list[dict], paused: bool = False) -> str:
     now = time.time()
     lines = []
     for s in sessions:
-        line = f"{s.get('project')}: working {format_duration(now - float(s.get('started_ts', now)))}"
-        line += f", {s.get('steps', 0)} steps"
+        line = t("{project}: working {time}, {steps} steps", project=s.get("project"),
+                 time=format_duration(now - float(s.get("started_ts", now))), steps=s.get("steps", 0))
         if s.get("last_tool"):
             last = s["last_tool"] + (f" ({s['last_desc']})" if s.get("last_desc") else "")
-            line += f". Last step {format_duration(now - s['last_activity'])} ago: {last}"
+            line += t(". Last step {time} ago: {step}",
+                      time=format_duration(now - s["last_activity"]), step=last)
         lines.append(line)
     if not lines:
-        lines.append("No agents working right now.")
+        lines.append(t("No agents working right now."))
     if paused:
-        lines.append("Keep-awake is PAUSED from the tray icon.")
+        lines.append(t("Keep-awake is PAUSED from the tray icon."))
     plugged, percent = power_status()
     if percent is not None:
-        lines.append(f"Power: {'plugged in' if plugged else 'on battery'}, {percent}%")
+        lines.append(t("Power: plugged in, {percent}%", percent=percent) if plugged
+                     else t("Power: on battery, {percent}%", percent=percent))
     return "\n".join(lines)
+
+
+def send_test() -> bool:
+    return notify(t("Agent Babysitter test"), t("If you can read this, phone alerts work!"),
+                  tags=["tada"], status_button=False)
 
 
 def setup_phone(topic: str | None) -> None:
@@ -713,8 +958,9 @@ def handle_crash(session: dict, cfg: dict) -> None:
     if session.get("resumed"):
         # The resumed run has ended too. Don't loop; let the person look.
         session_file(sid).unlink(missing_ok=True)
-        notify("Resumed run ended", f"{project}: the resumed Claude run has ended. "
-               "Check the result when you're back.", tags=["information_source"])
+        notify(t("Resumed run ended"),
+               t("{project}: the resumed Claude run has ended. Check the result when you're back.",
+                 project=project), tags=["information_source"])
         return
 
     if cfg.get("auto_resume") and exe and cwd and Path(cwd).is_dir():
@@ -731,16 +977,17 @@ def handle_crash(session: dict, cfg: dict) -> None:
             session.update(resumed=True, claude_pid=proc.pid, claude_exe=exe)
             write_session(session)
             log(f"Claude closed mid-task in {project}; resumed it (pid {proc.pid})")
-            notify("Claude crashed - resumed", f"{project}: Claude closed in the middle of the task, "
-                   "so I restarted it to continue. It can only use tools you already allowed.",
+            notify(t("Claude crashed - resumed"),
+                   t("{project}: Claude closed in the middle of the task, so I restarted it to continue. "
+                     "It can only use tools you already allowed.", project=project),
                    high=True, tags=["arrows_counterclockwise"])
             return
 
     session_file(sid).unlink(missing_ok=True)
-    hint = "" if cfg.get("auto_resume") else " (Auto-resume is off.)"
-    log(f"Claude closed mid-task in {project}{hint}")
-    notify("Claude stopped unexpectedly",
-           f"{project}: Claude closed in the middle of the task.{hint}", high=True, tags=["x"])
+    hint = "" if cfg.get("auto_resume") else " " + t("(Auto-resume is off.)")
+    log(f"Claude closed mid-task in {project}")
+    notify(t("Claude stopped unexpectedly"),
+           t("{project}: Claude closed in the middle of the task.", project=project) + hint, high=True, tags=["x"])
 
 
 # --------------------------------------------------------------------------- tray icon
@@ -757,6 +1004,12 @@ def tray_image(color: str):
 TRAY_COLORS = {"awake": "#2e9d57", "idle": "#8a8a8a", "paused": "#e08a1e"}
 
 
+def open_check_window() -> None:
+    # A separate process: a window can't share a thread with the tray icon.
+    subprocess.Popen([sys.executable, str(SCRIPT), "check", "--window"], cwd=str(HOME),
+                     creationflags=subprocess.CREATE_NO_WINDOW)
+
+
 def make_tray(state: dict):
     """Create the tray icon, or None if the tray libraries aren't installed."""
     try:
@@ -765,8 +1018,9 @@ def make_tray(state: dict):
         return None
 
     def show_status(icon, item):
+        style = 0x40 | (0x180000 if language() == "fa" else 0)  # right-aligned, right-to-left
         ctypes.windll.user32.MessageBoxW(None, status_report(active_sessions(), state["paused"]),
-                                         "Agent Babysitter", 0x40)
+                                         "Agent Babysitter", style)
 
     def toggle_pause(icon, item):
         state["paused"] = not state["paused"]
@@ -781,9 +1035,7 @@ def make_tray(state: dict):
         state["wake"].set()
 
     def can_i_leave(icon, item):
-        # A separate process, for the same reason as the project picker below.
-        subprocess.Popen([sys.executable, str(SCRIPT), "check", "--window"], cwd=str(HOME),
-                         creationflags=subprocess.CREATE_NO_WINDOW)
+        open_check_window()
 
     def choose_project(icon, item):
         # A separate process: the picker window can't share a thread with the tray icon.
@@ -803,17 +1055,28 @@ def make_tray(state: dict):
         state["stop"] = True
         state["wake"].set()
 
+    def text(english: str):
+        return lambda item: rtl(t(english))  # looked up each time, so the language can change
+
+    def language_item(code: str):
+        def choose(icon, item):
+            save_config({**load_config(), "language": code})
+            state["wake"].set()  # updates the tooltip
+        return pystray.MenuItem(LANGUAGES[code], choose, radio=True,
+                                checked=lambda item: language() == code)
+
     menu = pystray.Menu(
-        pystray.MenuItem("Can I leave now?", can_i_leave),
-        pystray.MenuItem("Status", show_status, default=True),
-        pystray.MenuItem("I'm away - choose a project...", choose_project),
-        pystray.MenuItem("Turn OFF away mode", stop_away,
+        pystray.MenuItem(text("Can I leave now?"), can_i_leave),
+        pystray.MenuItem(text("Status"), show_status, default=True),
+        pystray.MenuItem(text("I'm away - choose a project..."), choose_project),
+        pystray.MenuItem(text("Turn OFF away mode"), stop_away,
                          enabled=lambda item: load_away() is not None),
-        pystray.MenuItem("Keep awake now", toggle_manual,
+        pystray.MenuItem(text("Keep awake now"), toggle_manual,
                          checked=lambda item: manual_until() is not None),
-        pystray.MenuItem("Allow sleep (pause)", toggle_pause, checked=lambda item: state["paused"]),
-        pystray.MenuItem("Open log", open_log),
-        pystray.MenuItem("Quit", quit_app),
+        pystray.MenuItem(text("Allow sleep (pause)"), toggle_pause, checked=lambda item: state["paused"]),
+        pystray.MenuItem("Language / زبان", pystray.Menu(*map(language_item, LANGUAGES))),
+        pystray.MenuItem(text("Open log"), open_log),
+        pystray.MenuItem(text("Quit"), quit_app),
     )
     return pystray.Icon("agent-babysitter", tray_image(TRAY_COLORS["idle"]), "Agent Babysitter", menu)
 
@@ -829,7 +1092,7 @@ def update_tray(icon, state: dict) -> None:
     if state.get("mode") != mode:
         state["mode"] = mode
         icon.icon = tray_image(TRAY_COLORS[mode])
-    icon.title = ("Agent Babysitter: " + state["text"])[:120]
+    icon.title = rtl(("Agent Babysitter: " + state["text"])[:120])
 
 
 # --------------------------------------------------------------------------- background loop
@@ -854,7 +1117,7 @@ def run(watch: list[str], auto_exit: bool) -> None:
     PIDFILE.write_text(str(os.getpid()))
     log(f"Babysitter started (pid {os.getpid()})" + (f", watching {', '.join(watch)}" if watch else ""))
 
-    state = {"stop": False, "paused": False, "awake": False, "text": "starting",
+    state = {"stop": False, "paused": False, "awake": False, "text": t("starting"),
              "wake": threading.Event()}
     icon = make_tray(state) if load_config().get("tray") else None
     try:
@@ -945,18 +1208,20 @@ def monitor_loop(watch: list[str], auto_exit: bool, state: dict, icon) -> None:
                 else:
                     if offline_since is not None:
                         down = now - offline_since
-                        log(f"Internet is back after {format_duration(down)}")
+                        log(f"Internet is back after {down:.0f} s")
                         if down >= OFFLINE_ALERT_SECONDS and busy:
-                            notify("Internet was down",
-                                   f"No internet for {format_duration(down)} "
-                                   f"(from {datetime.fromtimestamp(offline_since):%H:%M}). "
-                                   "Claude may have stopped with a connection error - tap Status.",
+                            clock = f"{datetime.fromtimestamp(offline_since):%H:%M}"
+                            notify(t("Internet was down"),
+                                   t("No internet for {time} (from {clock}). Claude may have stopped "
+                                     "with a connection error - tap Status.",
+                                     time=format_duration(down), clock=clock),
                                    high=True, tags=["signal_strength"])
                         offline_since = None
-                    if any(c in ("status", "s", "?") for c in commands):
-                        notify("Agent status", status_report(sessions, state["paused"]), tags=["bar_chart"])
+                    if any(c in ("status", "s", "?", "وضعیت", "؟") for c in commands):
+                        notify(t("Agent status"), status_report(sessions, state["paused"]), tags=["bar_chart"])
                     elif commands:
-                        notify("Unknown command", 'Send "status" to see what your agents are doing.')
+                        notify(t("Unknown command"),
+                               t('Send "status" to see what your agents are doing.'))
 
             # Stuck detection: no hook activity for a long time.
             stuck_after = float(cfg["stuck_minutes"]) * 60
@@ -965,33 +1230,34 @@ def monitor_loop(watch: list[str], auto_exit: bool, state: dict, icon) -> None:
                 quiet = now - s["last_activity"]
                 if quiet >= stuck_after and sid not in stuck_alerted:
                     stuck_alerted.add(sid)
-                    notify(f"{s.get('agent', 'Claude')} may be stuck",
-                           f"{s.get('project')}: no activity for {format_duration(quiet)}. "
-                           "It may be stuck or waiting for you.", high=True, tags=["hourglass"])
+                    notify(t("{agent} may be stuck", agent=s.get("agent", "Claude")),
+                           t("{project}: no activity for {time}. It may be stuck or waiting for you.",
+                             project=s.get("project"), time=format_duration(quiet)), high=True, tags=["hourglass"])
                 elif quiet < stuck_after:
                     stuck_alerted.discard(sid)
 
             # Power: warn if unplugged or battery low while an agent works.
             plugged, percent = power_status()
             if busy and was_plugged is True and plugged is False:
-                notify("Laptop unplugged", f"An agent is working but the laptop is on battery ({percent}%).",
+                notify(t("Laptop unplugged"),
+                       t("An agent is working but the laptop is on battery ({percent}%).", percent=percent),
                        high=True, tags=["electric_plug"])
             if busy and plugged is False and percent is not None \
                     and percent <= int(cfg["battery_warn_percent"]) and not battery_alerted:
                 battery_alerted = True
-                notify("Battery low", f"Battery at {percent}% while an agent is working.",
+                notify(t("Battery low"), t("Battery at {percent}% while an agent is working.", percent=percent),
                        high=True, tags=["battery"])
             if plugged:
                 battery_alerted = False
             was_plugged = plugged
 
             if state["paused"]:
-                state["text"] = "paused - PC may sleep"
+                state["text"] = t("paused - PC may sleep")
             elif busy:
-                state["text"] = "keeping PC awake (" + ", ".join(
-                    [s.get("project", "?") for s in sessions] + other) + ")"
+                state["text"] = t("keeping PC awake ({what})", what=", ".join(
+                    [s.get("project", "?") for s in sessions] + [t(o) for o in other]))
             else:
-                state["text"] = "idle"
+                state["text"] = t("idle")
             update_tray(icon, state)
 
             if busy:
@@ -1037,11 +1303,25 @@ def project_name(data: dict, session: dict | None) -> str:
     return Path(cwd).name if cwd else "Claude Code"
 
 
+def read_hook_input() -> dict:
+    """The JSON sent by the editor. It is always UTF-8, which is not what sys.stdin expects."""
+    raw = sys.stdin.buffer.read().decode("utf-8-sig", errors="replace") if sys.stdin else ""
+    return json.loads(raw) if raw.strip() else {}
+
+
+def translate_claude_message(message: str) -> str:
+    """Claude Code's own messages are in English; translate the common ones."""
+    message = message.strip()
+    m = re.fullmatch(r"Claude needs your permission to use (.+?)\.?", message, re.DOTALL)
+    if m:
+        return t("Claude needs your permission to use {tool}", tool=m.group(1))
+    return t(message)
+
+
 def hook(event: str) -> None:
     """Called by Claude Code. Must never fail or block Claude, so errors are only logged."""
     try:
-        raw = (sys.stdin.read() if sys.stdin else "").lstrip("﻿")  # Windows tools may add a BOM
-        data = json.loads(raw) if raw.strip() else {}
+        data = read_hook_input()
         sid = str(data.get("session_id") or "unknown")
         f = session_file(sid)
 
@@ -1081,8 +1361,9 @@ def hook(event: str) -> None:
             if session and session.get("started_ts"):
                 took = time.time() - float(session["started_ts"])
                 if took >= float(load_config()["notify_after_minutes"]) * 60 or session.get("resumed"):
-                    notify("Claude finished",
-                           f"{project_name(data, session)}: task finished after {format_duration(took)}.",
+                    notify(t("Claude finished"),
+                           t("{project}: task finished after {time}.",
+                             project=project_name(data, session), time=format_duration(took)),
                            tags=["white_check_mark"])
 
         elif event == "end":
@@ -1099,7 +1380,8 @@ def hook(event: str) -> None:
                 if kind == "permission_prompt" or "permission" in message.lower():
                     session["waiting"] = True  # "Can I leave now?" shows this until the next step
                 write_session(session)
-            notify("Claude needs you", f"{project_name(data, session)}: {message}",
+            notify(t("Claude needs you"),
+                   f"{project_name(data, session)}: {translate_claude_message(message)}",
                    high=True, tags=["warning"])
     except Exception as e:  # noqa: BLE001 - a hook must never crash
         log(f"Hook '{event}' error: {e!r}")
@@ -1120,8 +1402,7 @@ def find_antigravity_ancestor() -> int | None:
 def antigravity_hook(event: str) -> None:
     """Called by Antigravity, which expects a JSON answer. Must never fail or block it."""
     try:
-        raw = (sys.stdin.read() if sys.stdin else "").lstrip("\ufeff")
-        data = json.loads(raw) if raw.strip() else {}
+        data = read_hook_input()
         sid = "ag-" + str(data.get("conversationId") or "unknown")
         session = read_session(sid)
 
@@ -1132,11 +1413,12 @@ def antigravity_hook(event: str) -> None:
             if session:
                 took = time.time() - float(session.get("started_ts", time.time()))
                 if data.get("terminationReason") == "ERROR":
-                    notify("Antigravity stopped with an error", f"{session['project']}: "
-                           f"{str(data.get('error') or 'unknown error')[:200]}", high=True, tags=["x"])
+                    error = str(data.get("error") or t("unknown error"))[:200]
+                    notify(t("Antigravity stopped with an error"), f"{session['project']}: {error}", high=True, tags=["x"])
                 elif took >= float(load_config()["notify_after_minutes"]) * 60:
-                    notify("Antigravity finished", f"{session['project']}: task finished after "
-                           f"{format_duration(took)}.", tags=["white_check_mark"])
+                    notify(t("Antigravity finished"),
+                           t("{project}: task finished after {time}.", project=session["project"],
+                             time=format_duration(took)), tags=["white_check_mark"])
             return
 
         if session is None:
@@ -1175,12 +1457,14 @@ def install_antigravity(uninstall: bool = False) -> None:
     hooks.pop(ANTIGRAVITY_NAME, None)
     if not uninstall:
         # A small .cmd file avoids quoting problems with the way Windows runs hook commands.
-        python = Path(sys.executable).with_name("python.exe")
+        # Its paths avoid the user name, which cmd can't read if it is in Persian, for example.
+        python = str(Path(sys.executable).with_name("python.exe")).replace(
+            str(Path.home()), "%USERPROFILE%")
         ANTIGRAVITY_WRAPPER.parent.mkdir(parents=True, exist_ok=True)
         ANTIGRAVITY_WRAPPER.write_text(
             "@echo off\n"
-            f'if exist "{APP_SCRIPT}" "{python}" "{APP_SCRIPT}" antigravity %1\n',
-            encoding="mbcs")
+            f'if exist "%~dp0{APP_SCRIPT.name}" "{python}" "%~dp0{APP_SCRIPT.name}" antigravity %1\n',
+            encoding="mbcs", errors="replace")
         path = str(ANTIGRAVITY_WRAPPER)
         path = f'"{path}"' if " " in path else path
 
@@ -1408,76 +1692,83 @@ def departure_checks() -> list[dict]:
 
     plugged, percent = power_status()
     if percent is None:
-        row(True, "This computer has no battery to run out")
+        row(True, t("This computer has no battery to run out"))
     elif plugged:
-        row(True, f"The charger is connected (battery {percent}%)")
+        row(True, t("The charger is connected (battery {percent}%)", percent=percent))
     else:
-        row(False, f"The charger is not connected (battery {percent}%)", "Plug in the charger.")
+        row(False, t("The charger is not connected (battery {percent}%)", percent=percent),
+            t("Plug in the charger."))
 
     lid = lid_action_plugged_in()
     if percent is not None:
         if lid == 0:
-            row(True, "Closing the lid won't stop the work (while plugged in)")
+            row(True, t("Closing the lid won't stop the work (while plugged in)"))
         else:
-            what = {1: "sleep", 2: "hibernate", 3: "shut down"}.get(lid, "probably sleep")
-            row(False, f"Closing the lid will make the laptop {what}",
-                "Change this setting with: python babysitter.py check --fix-lid",
-                ("Fix it", fix_lid_setting))
+            what = {1: t("Closing the lid will make the laptop sleep"),
+                    2: t("Closing the lid will make the laptop hibernate"),
+                    3: t("Closing the lid will make the laptop shut down")}
+            row(False, what.get(lid, t("Closing the lid will probably make the laptop sleep")),
+                t("Change this setting with: python babysitter.py check --fix-lid"),
+                (t("Fix it"), fix_lid_setting))
 
     if internet_works(cfg):
-        row(True, "The internet works")
+        row(True, t("The internet works"))
     else:
-        row(False, "The internet or the alert service can't be reached", "Check your Wi-Fi.",
-            ("Open Wi-Fi settings", lambda: os.startfile("ms-settings:network-status")))
+        row(False, t("The internet or the alert service can't be reached"), t("Check your Wi-Fi."),
+            (t("Open Wi-Fi settings"), lambda: os.startfile("ms-settings:network-status")))
 
     if windows_restart_waiting():
-        row(False, "Windows is waiting to restart",
-            "Save your work and restart before you start a long task.",
-            ("Open Windows Update", lambda: os.startfile("ms-settings:windowsupdate")))
+        row(False, t("Windows is waiting to restart"),
+            t("Save your work and restart before you start a long task."),
+            (t("Open Windows Update"), lambda: os.startfile("ms-settings:windowsupdate")))
     else:
-        row(True, "Windows is not waiting to restart")
+        row(True, t("Windows is not waiting to restart"))
 
     if hook_interpreter(default_settings_path()):
-        row(True, "Babysitter is connected to Claude Code")
+        row(True, t("Babysitter is connected to Claude Code"))
     else:
-        row(False, "Babysitter is not connected to Claude Code",
-            "Run: python babysitter.py install-hooks  (then open a NEW Claude Code session)")
+        row(False, t("Babysitter is not connected to Claude Code"),
+            t("Run: python babysitter.py install-hooks  (then open a NEW Claude Code session)"))
     if (Path.home() / ".gemini").is_dir():
         try:
             connected = ANTIGRAVITY_NAME in load_settings(ANTIGRAVITY_HOOKS)
         except (OSError, ValueError):
             connected = False
         row(True if connected else None,
-            f"Babysitter is {'' if connected else 'not '}connected to Antigravity's own agent",
-            "" if connected else "Only needed if you use it. Run: python babysitter.py install-hooks")
+            t("Babysitter is connected to Antigravity's own agent") if connected
+            else t("Babysitter is not connected to Antigravity's own agent"),
+            "" if connected else t("Only needed if you use it. Run: python babysitter.py install-hooks"))
 
     if PAUSED.exists() and babysitter_pid():
-        row(False, "Keeping the PC awake is paused",
-            'Right-click the tray icon and untick "Allow sleep (pause)".')
+        row(False, t("Keeping the PC awake is paused"),
+            t('Right-click the tray icon and untick "Allow sleep (pause)".'))
 
     sessions = active_sessions()
     for s in sessions:
         if s.get("waiting"):
-            row(False, f"{s.get('project')}: Claude asked for your permission",
-                "Answer it before you go. Already answered? Then this disappears after the step ends.")
+            row(False, t("{project}: Claude asked for your permission", project=s.get("project")),
+                t("Answer it before you go. Already answered? Then this disappears after the step ends."))
     if not sessions:
-        row(None, "No agent is working right now", "Start your task first, then check again.")
+        row(None, t("No agent is working right now"), t("Start your task first, then check again."))
     elif babysitter_pid():
-        row(True, "Working now: " + ", ".join(str(s.get("project")) for s in sessions))
+        row(True, t("Working now: {projects}",
+                    projects=", ".join(str(s.get("project")) for s in sessions)))
     else:
-        row(False, "An agent is working, but Babysitter is not running",
-            "The PC may sleep. Click Start.", ("Start", start_background))
+        row(False, t("An agent is working, but Babysitter is not running"),
+            t("The PC may sleep. Click Start."), (t("Start"), start_background))
 
     if cfg["ntfy_topic"]:
-        row(True, "Phone alerts are on")
+        row(True, t("Phone alerts are on"))
     else:
-        row(None, "Phone alerts are off", "You won't get a message if the work stops. "
-            "Run: python babysitter.py setup-phone")
+        row(None, t("Phone alerts are off"), t("You won't get a message if the work stops. "
+                                            "Run: python babysitter.py setup-phone"))
     return rows
 
 
 def check(fix_lid: bool) -> None:
     """Pre-departure checklist in the terminal."""
+    global terminal_only
+    terminal_only = True
     if fix_lid:
         fix_lid_setting()
         print("Lid setting changed: closing the lid while plugged in now does nothing.\n")
@@ -1507,6 +1798,8 @@ def check_window() -> None:
     import tkinter as tk
 
     green, red, grey = "#1f7a43", "#b3261e", "#5f6368"
+    right = language() == "fa"  # mirror the window for right-to-left text
+    side, other_side, anchor = ("right", "left", "e") if right else ("left", "right", "w")
     root = tk.Tk()
     root.title("Agent Babysitter")
     root.configure(bg="white")
@@ -1523,12 +1816,12 @@ def check_window() -> None:
             results.put(departure_checks())
         except Exception as e:  # noqa: BLE001 - never show green after a failed check
             log(f"Check failed: {e!r}")
-            results.put([{"ok": False, "text": "The check itself failed",
-                          "fix": f"See {LOGFILE}", "button": None}])
+            results.put([{"ok": False, "text": t("The check itself failed"),
+                          "fix": t("See {file}", file=LOGFILE), "button": None}])
 
     def refresh() -> None:
         again.configure(state="disabled")
-        banner.configure(text="Checking...", bg=grey)
+        banner.configure(text=t("Checking..."), bg=grey)
         threading.Thread(target=work, daemon=True).start()
         root.after(100, wait)
 
@@ -1545,43 +1838,172 @@ def check_window() -> None:
             log(f"Could not open the fix: {e!r}")
         refresh()
 
+    def sentence(parent, text: str, font: tuple, color: str) -> None:
+        tk.Label(parent, text=rtl_wrap(text, font, 400), bg="white", fg=color, font=font, anchor=anchor,
+                 justify=side, wraplength=0 if right else 400).pack(fill="x")
+
     def show(rows: list[dict]) -> None:
         for child in body.winfo_children():
             child.destroy()
         problems = sum(r["ok"] is False for r in rows)
         if problems:
-            banner.configure(bg=red, text=f"Not yet: {problems} thing{'s' * (problems > 1)} to fix")
+            banner.configure(bg=red, text=t("Not yet: 1 thing to fix") if problems == 1
+                             else t("Not yet: {n} things to fix", n=problems))
         elif active_sessions():
-            banner.configure(bg=green, text="Yes, you can leave")
+            banner.configure(bg=green, text=t("Yes, you can leave"))
         else:
-            banner.configure(bg=green, text="Ready: start your task")
+            banner.configure(bg=green, text=t("Ready: start your task"))
         for r in sorted(rows, key=lambda r: {False: 0, None: 1, True: 2}[r["ok"]]):
             mark, color = {True: ("\u2714", green), False: ("\u2716", red), None: ("i", grey)}[r["ok"]]
             line = tk.Frame(body, bg="white", pady=4)
             line.pack(fill="x")
             tk.Label(line, text=mark, fg=color, bg="white", width=2,
-                     font=("Segoe UI", 12, "bold")).pack(side="left", anchor="n")
+                     font=("Segoe UI", 12, "bold")).pack(side=side, anchor="n")
             words = tk.Frame(line, bg="white")
-            words.pack(side="left", fill="x", expand=True)
-            tk.Label(words, text=r["text"], bg="white", font=("Segoe UI", 11), anchor="w",
-                     justify="left", wraplength=400).pack(fill="x")
+            words.pack(side=side, fill="x", expand=True)
+            sentence(words, r["text"], ("Segoe UI", 11), "black")
             if r["button"]:
                 text, action = r["button"]
-                tk.Button(line, text=text, command=lambda a=action: press(a)).pack(side="right", padx=4)
-            if r["fix"] and not (r["button"] and r["button"][0] == "Fix it"):
-                tk.Label(words, text=r["fix"], bg="white", fg=grey, font=("Segoe UI", 9), anchor="w",
-                         justify="left", wraplength=400).pack(fill="x")
+                tk.Button(line, text=rtl(text), command=lambda a=action: press(a)).pack(
+                    side=other_side, padx=4)
+            if r["fix"] and not (r["button"] and r["button"][0] == t("Fix it")):
+                sentence(words, r["fix"], ("Segoe UI", 9), grey)
         again.configure(state="normal")
 
-    tk.Label(root, text="This checks for common problems. Claude may still stop to ask you a question.",
+    tk.Label(root, text=rtl(t(
+        "This checks for common problems. Claude may still stop to ask you a question.")),
              bg="white", fg=grey, font=("Segoe UI", 9), padx=20).pack(fill="x")
     buttons = tk.Frame(root, bg="white", pady=14)
     buttons.pack()
-    again = tk.Button(buttons, text="Check again", width=14, command=refresh)
-    again.pack(side="left", padx=4)
-    tk.Button(buttons, text="Close", width=14, command=root.destroy).pack(side="left", padx=4)
+    again = tk.Button(buttons, text=t("Check again"), width=14, command=refresh)
+    again.pack(side=side, padx=4)
+    tk.Button(buttons, text=t("Close"), width=14, command=root.destroy).pack(side=side, padx=4)
     root.bind("<Escape>", lambda event: root.destroy())
     refresh()
+    root.focus_force()
+    root.mainloop()
+
+
+# --------------------------------------------------------------------------- graphical installer
+
+def setup_window(lang: str | None) -> None:
+    """Graphical installer: the same steps as install.bat, readable in any language."""
+    import queue
+    import tkinter as tk
+
+    if lang:
+        save_config({**load_config(), "language": lang})
+    green, red, grey = "#1f7a43", "#b3261e", "#5f6368"
+    right = language() == "fa"
+    side, anchor, justify = ("right", "e", "right") if right else ("left", "w", "left")
+    normal, small = ("Segoe UI", 11), ("Segoe UI", 9)
+    root = tk.Tk()
+    root.title(t("Agent Babysitter - Install"))
+    root.configure(bg="white")
+    root.resizable(False, False)
+    banner = tk.Label(root, text=t("Installing..."), bg=grey, fg="white",
+                      font=("Segoe UI", 20, "bold"), width=30, pady=16)
+    banner.pack(fill="x")
+    body = tk.Frame(root, bg="white", padx=20, pady=12)
+    body.pack(fill="both")
+    results: queue.Queue = queue.Queue()
+
+    def label(text: str, font: tuple = normal, color: str = "black") -> tk.Label:
+        widget = tk.Label(body, text=rtl_wrap(text, font, 460), font=font, fg=color, bg="white",
+                          anchor=anchor, justify=justify, wraplength=0 if right else 460, pady=2)
+        widget.pack(fill="x")
+        return widget
+
+    def done(text: str) -> None:
+        # The tick has its own label: next to Persian text it would mix up the word order.
+        line = tk.Frame(body, bg="white")
+        line.pack(fill="x")
+        for part in ("\u2714", rtl(text)):
+            tk.Label(line, text=part, font=normal, fg=green, bg="white", pady=2).pack(side=side)
+
+    def work() -> None:
+        try:
+            pip = subprocess.run([sys.executable, "-m", "pip", "install", "--user", "--quiet",
+                                  "--disable-pip-version-check", "pystray", "pillow"],
+                                 capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
+            if pip.returncode:
+                log(f"Tray libraries not installed: {pip.stderr.decode(errors='replace')[-500:]}")
+            results.put(("tray", pip.returncode == 0))
+            install_hooks(default_settings_path())
+            results.put(("hooks", True))
+            setup_phone(None)
+            results.put(("done", True))
+        except Exception as e:  # noqa: BLE001 - show every failure in the window
+            log(f"Setup failed: {e!r}")
+            results.put(("failed", str(e)))
+
+    def wait() -> None:
+        try:
+            step, value = results.get_nowait()
+        except queue.Empty:
+            root.after(100, wait)
+            return
+        if step == "tray":
+            if value:
+                done(t("Tray icon"))
+            else:
+                label(t("Could not install the tray icon. Everything else still works."), color=grey)
+        elif step == "hooks":
+            done(t("Connection to Claude Code"))
+        elif step == "done":
+            done(t("Phone alerts"))
+            banner.configure(text=t("Installed"), bg=green)
+            show_phone()
+            return
+        else:
+            banner.configure(text=t("Installation failed"), bg=red)
+            label(value, color=red)
+            label(t("See {file}", file=LOGFILE), small, grey)
+            tk.Button(body, text=t("Close"), width=14, command=root.destroy).pack(pady=8)
+            return
+        root.after(100, wait)
+
+    def show_phone() -> None:
+        topic = load_config()["ntfy_topic"]
+        label("")
+        label(t("Now connect your phone:"), ("Segoe UI", 12, "bold"))
+        label(t("1. Install the free ntfy app on your phone (Google Play or App Store)."))
+        label(t("2. In the app, tap + and enter exactly this name:"))
+        line = tk.Frame(body, bg="white", pady=4)
+        line.pack()
+        name = tk.Entry(line, width=30, font=("Consolas", 13), justify="center")
+        name.insert(0, topic)
+        name.configure(state="readonly")
+        name.pack(side=side, padx=4)
+
+        def copy() -> None:
+            root.clipboard_clear()
+            root.clipboard_append(topic)
+
+        tk.Button(line, text=t("Copy"), width=8, command=copy).pack(side=side, padx=4)
+        label(t("Keep this name private. Anyone who knows it can read your alerts."), small, grey)
+        label(t("3. Then click the test button. A message should arrive on your phone."))
+
+        def test() -> None:
+            result.configure(text="...", fg=grey)
+            root.update_idletasks()
+            ok = send_test()
+            result.configure(fg=green if ok else red, text=rtl(
+                t("Sent! Check your phone.") if ok
+                else t("Sending failed. Check your internet connection.")))
+
+        tk.Button(body, text=t("Send a test alert"), width=24, command=test).pack(pady=4)
+        result = tk.Label(body, bg="white", font=normal)
+        result.pack()
+        label(t("Last step: open a NEW Claude Code session."), ("Segoe UI", 12, "bold"))
+        buttons = tk.Frame(body, bg="white", pady=8)
+        buttons.pack()
+        tk.Button(buttons, text=rtl(t("Can I leave now?")), width=20,
+                  command=open_check_window).pack(side=side, padx=4)
+        tk.Button(buttons, text=t("Close"), width=14, command=root.destroy).pack(side=side, padx=4)
+
+    threading.Thread(target=work, daemon=True).start()
+    root.after(100, wait)
     root.focus_force()
     root.mainloop()
 
@@ -1592,7 +2014,12 @@ def main(argv: list[str] | None = None) -> None:
     if os.name != "nt":
         sys.exit("Agent Babysitter currently supports Windows only.")
 
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None:
+            stream.reconfigure(errors="replace")  # folder names in any alphabet must not crash us
+
     p = argparse.ArgumentParser(prog="babysitter", description="Keep Windows awake while AI agents work.")
+    p.add_argument("--version", action="version", version=f"Agent Babysitter {VERSION}")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     r = sub.add_parser("run", help="run the babysitter in the foreground")
@@ -1618,6 +2045,9 @@ def main(argv: list[str] | None = None) -> None:
     for name in ("install-hooks", "uninstall-hooks"):
         s = sub.add_parser(name)
         s.add_argument("--settings", type=Path, default=default_settings_path())
+
+    su = sub.add_parser("setup", help="graphical installer")
+    su.add_argument("--language", choices=list(LANGUAGES))
 
     sp = sub.add_parser("setup-phone", help="turn on phone alerts (ntfy app)")
     sp.add_argument("--topic", help="use this ntfy topic instead of a random one")
@@ -1662,6 +2092,8 @@ def main(argv: list[str] | None = None) -> None:
         install_hooks(args.settings)
     elif args.cmd == "uninstall-hooks":
         install_hooks(args.settings, uninstall=True)
+    elif args.cmd == "setup":
+        setup_window(args.language)
     elif args.cmd == "setup-phone":
         setup_phone(args.topic)
     elif args.cmd == "check":
@@ -1674,8 +2106,7 @@ def main(argv: list[str] | None = None) -> None:
     elif args.cmd == "test-notify":
         if not load_config().get("ntfy_topic"):
             sys.exit("Phone alerts are off. Run:  python babysitter.py setup-phone")
-        ok = notify("Agent Babysitter test", "If you can read this, phone alerts work!", tags=["tada"],
-                    status_button=False)
+        ok = send_test()
         print("Sent! Check your phone." if ok else f"Sending failed - see {LOGFILE}")
     elif args.cmd == "status":
         status()
