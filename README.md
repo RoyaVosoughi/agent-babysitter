@@ -51,6 +51,37 @@ Babysitter covers **every** Claude Code project on the PC. Claude Code runs an i
 
 To remove it, double-click **`uninstall.bat`**.
 
+## Antigravity
+
+- **Claude Code inside Antigravity** is covered by the Claude Code connection.
+- **Antigravity's own agent** is connected by `install-hooks` (in `~\.gemini\config\hooks.json`). Restart Antigravity afterwards. It has no "needs your permission" alert.
+
+## Everything else on your computer
+
+```powershell
+python babysitter.py autostart on               # always in the tray
+python babysitter.py set watch_activity on      # awake while CPU or network is busy
+python babysitter.py set watch_programs ffmpeg.exe,blender.exe
+python babysitter.py keep-awake --hours 2       # or tick "Keep awake now" in the tray
+python babysitter.py allow-sleep
+```
+
+Activity detection waits for 1 minute of steady CPU (30%+) or network (500+ KB/s) use, and lets the PC sleep after 5 quiet minutes. A very light or paused job can be missed, so use the manual switch when it matters.
+
+## I'm away: work from your phone
+
+Right-click the tray icon, choose **I'm away - choose a project...** and pick one project. It:
+
+- keeps the PC awake until you choose **Turn OFF away mode**
+- opens one Claude Remote Control window for that project, so you can work in it from the Claude app (**Code** tab)
+- reopens that window if it closes after working for a while (for example after a long internet outage)
+
+The first time for each project, the window asks two questions. Answer `y` to both.
+
+To also continue the chats you have open in VS Code or Antigravity, turn this on once: in the Claude panel type `/`, then **Enable Remote Control for all sessions**. Keep the editor open.
+
+To choose which folders the list offers: `python babysitter.py set away_projects "C:\path\one;C:\path\two"`. This works with Claude only, not Antigravity's own agent.
+
 ## Before you leave the computer
 
 ```powershell

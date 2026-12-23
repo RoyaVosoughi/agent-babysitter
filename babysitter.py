@@ -3,6 +3,10 @@ sends alerts to your phone, and can resume Claude if it crashes.
 
 How it works
 ------------
+* Antigravity's own agent reports the same way, through Antigravity's hooks.
+  (Claude Code running inside Antigravity uses the Claude Code hooks.)
+* Anything else (downloads, renders, scripts) is covered by activity detection,
+  a list of programs to watch, or a manual "keep awake" switch.
 * Claude Code hooks call this script when you send a prompt, when Claude uses a
   tool, when it needs your attention, and when it finishes. Each working session
   is recorded as a small file in ~/.agent-babysitter/sessions/.
@@ -20,7 +24,11 @@ Commands
   python babysitter.py set KEY VALUE     change a setting (e.g. set auto_resume on)
   python babysitter.py setup-phone       turn on phone alerts
   python babysitter.py test-notify       send a test alert to your phone
-  python babysitter.py install-hooks     add the hooks to Claude Code settings
+  python babysitter.py keep-awake [--hours N]  stay awake, whatever is running
+  python babysitter.py allow-sleep       turn that off again
+  python babysitter.py away on|off       "I'm out": stay awake and accept work from your phone
+  python babysitter.py autostart on|off  run in the tray whenever Windows starts
+  python babysitter.py install-hooks     connect to Claude Code and Antigravity
   python babysitter.py uninstall-hooks   remove them again
   python babysitter.py run [--watch X]   run in the foreground (e.g. --watch ollama.exe)
 """
@@ -48,10 +56,15 @@ SESSIONS = HOME / "sessions"
 PIDFILE = HOME / "babysitter.pid"
 LOGFILE = HOME / "babysitter.log"
 CONFIG = HOME / "config.json"
+MANUAL = HOME / "keep-awake.json"   # exists while the manual "keep awake" switch is on
+TAKEOVER = HOME / "takeover"        # a newer babysitter asks the running one to leave
+AWAY = HOME / "away.json"           # exists while "I'm away" is on
 
 POLL_SECONDS = 10           # how often the background process checks
 IDLE_EXIT_SECONDS = 120     # exit after being idle this long (auto mode)
 STALE_SECONDS = 3 * 3600    # forget a session with no activity for this long
+ANTIGRAVITY_STALE_SECONDS = 30 * 60  # shorter: its "stop" hook doesn't always fire
+ACTIVITY_START_SECONDS = 60  # CPU/network must stay busy this long to count
 OFFLINE_ALERT_SECONDS = 60  # report internet outages at least this long
 
 DEFAULT_CONFIG = {
@@ -62,6 +75,12 @@ DEFAULT_CONFIG = {
     "battery_warn_percent": 20,     # alert when battery drops below this while working
     "auto_resume": False,           # restart Claude once if it closes in the middle of a task
     "tray": True,                   # show a tray icon while agents work
+    "away_projects": "",            # folders for "I'm away", separated by ";" (empty = recent ones)
+    "watch_programs": "",           # e.g. "ffmpeg.exe,blender.exe": awake while they run
+    "watch_activity": False,        # awake while the CPU or network is busy
+    "cpu_busy_percent": 30,         # "busy" means at least this much CPU ...
+    "network_busy_kbps": 500,       # ... or this many KB per second on the network
+    "activity_quiet_minutes": 5,    # may sleep after this long without activity
 }
 
 RESUME_PROMPT = (
@@ -191,6 +210,275 @@ def power_status() -> tuple[bool | None, int | None]:
     return plugged, percent
 
 
+class MIB_IFROW(ctypes.Structure):
+    _fields_ = (
+        [("wszName", wintypes.WCHAR * 256)]
+        + [(n, wintypes.DWORD) for n in ("dwIndex", "dwType", "dwMtu", "dwSpeed", "dwPhysAddrLen")]
+        + [("bPhysAddr", ctypes.c_ubyte * 8)]
+        + [(n, wintypes.DWORD) for n in (
+            "dwAdminStatus", "dwOperStatus", "dwLastChange",
+            "dwInOctets", "dwInUcastPkts", "dwInNUcastPkts", "dwInDiscards", "dwInErrors",
+            "dwInUnknownProtos", "dwOutOctets", "dwOutUcastPkts", "dwOutNUcastPkts",
+            "dwOutDiscards", "dwOutErrors", "dwOutQLen", "dwDescrLen")]
+        + [("bDescr", ctypes.c_ubyte * 256)]
+    )
+
+
+def cpu_times() -> tuple[int, int] | None:
+    """(idle, total) processor time since Windows started."""
+    idle, kernel, user = wintypes.FILETIME(), wintypes.FILETIME(), wintypes.FILETIME()
+    if not k32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user)):
+        return None
+    ticks = [(t.dwHighDateTime << 32) | t.dwLowDateTime for t in (idle, kernel, user)]
+    return ticks[0], ticks[1] + ticks[2]  # kernel time already includes idle time
+
+
+def network_bytes() -> dict[int, int]:
+    """Bytes sent + received so far, per network adapter (loopback excluded)."""
+    iphlpapi = ctypes.WinDLL("iphlpapi")
+    size = wintypes.ULONG(0)
+    iphlpapi.GetIfTable(None, ctypes.byref(size), False)  # asks how big the table is
+    buf = ctypes.create_string_buffer(size.value or 1)
+    if iphlpapi.GetIfTable(buf, ctypes.byref(size), False) != 0:
+        return {}
+    count = wintypes.DWORD.from_buffer(buf).value
+    rows = (MIB_IFROW * count).from_buffer(buf, ctypes.sizeof(wintypes.DWORD))
+    return {r.dwIndex: r.dwInOctets + r.dwOutOctets for r in rows if r.dwType != 24}
+
+
+class ActivityMonitor:
+    """Decides whether the computer is doing real work, from CPU and network use."""
+
+    def __init__(self) -> None:
+        self.previous = None
+        self.busy_since: float | None = None
+        self.last_busy = 0.0
+        self.active = False
+
+    def update(self, cfg: dict, now: float) -> bool:
+        sample = (now, cpu_times(), network_bytes())
+        previous, self.previous = self.previous, sample
+        if previous is None or not previous[1] or not sample[1]:
+            return self.active
+        seconds = now - previous[0]
+        total = sample[1][1] - previous[1][1]
+        if seconds <= 0 or seconds > 60 or total <= 0:  # e.g. just woke from sleep
+            self.busy_since = None
+            return self.active
+        cpu = 100 * (1 - (sample[1][0] - previous[1][0]) / total)
+        # Windows lists one adapter several times, so take the busiest one instead of adding up.
+        # The modulo handles the 32-bit counters wrapping around to zero.
+        moved = [(v - previous[2][i]) % 2**32 for i, v in sample[2].items() if i in previous[2]]
+        kbps = max(moved, default=0) / 1024 / seconds
+        if cpu >= float(cfg["cpu_busy_percent"]) or kbps >= float(cfg["network_busy_kbps"]):
+            self.busy_since = self.busy_since or previous[0]
+            if self.active or now - self.busy_since >= ACTIVITY_START_SECONDS:
+                self.active = True
+                self.last_busy = now
+        else:
+            self.busy_since = None
+            if now - self.last_busy >= float(cfg["activity_quiet_minutes"]) * 60:
+                self.active = False
+        return self.active
+
+
+# --------------------------------------------------------------------------- manual switch
+
+def manual_until() -> float | None:
+    """None = off, 0 = on until switched off, otherwise the time it ends."""
+    try:
+        until = float(json.loads(MANUAL.read_text(encoding="utf-8"))["until"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if until and time.time() >= until:
+        MANUAL.unlink(missing_ok=True)
+        return None
+    return until
+
+
+def set_manual(on: bool, hours: float = 0) -> None:
+    if on:
+        HOME.mkdir(parents=True, exist_ok=True)
+        MANUAL.write_text(json.dumps({"until": time.time() + hours * 3600 if hours else 0}),
+                          encoding="utf-8")
+    else:
+        MANUAL.unlink(missing_ok=True)
+
+
+# --------------------------------------------------------------------------- away mode
+# Runs `claude remote-control` in your project folders, so the Claude phone app can start
+# work there. It is restarted if it closes (it gives up after a long internet outage).
+
+AWAY_MAX_PROJECTS = 8       # how many recent projects to offer
+AWAY_RECENT_DAYS = 30
+
+
+def recent_projects() -> list[str]:
+    """Folders where Claude Code was used lately (in any editor), newest first."""
+    chosen = str(load_config()["away_projects"]).strip()
+    if chosen:
+        return [d.strip() for d in chosen.split(";") if Path(d.strip()).is_dir()]
+    newest = []
+    for folder in (Path.home() / ".claude" / "projects").glob("*"):
+        times = [(f.stat().st_mtime, f) for f in folder.glob("*.jsonl")]
+        if times:
+            newest.append(max(times))
+    result: list[str] = []
+    for mtime, transcript in sorted(newest, reverse=True):
+        if len(result) >= AWAY_MAX_PROJECTS or time.time() - mtime > AWAY_RECENT_DAYS * 86400:
+            break
+        try:
+            with transcript.open(encoding="utf-8") as f:
+                for _, line in zip(range(50), f):
+                    cwd = json.loads(line).get("cwd")
+                    if cwd:
+                        path = Path(cwd)
+                        if (path.is_dir() and path != Path.home() and not path.name.startswith(".")
+                                and str(path) not in result):
+                            result.append(str(path))
+                        break
+        except (OSError, ValueError, AttributeError):
+            continue
+    return result
+
+
+def find_claude_exe() -> str | None:
+    """The `claude` command, or the copy that ships inside the editor extension."""
+    found = shutil.which("claude")
+    if found:
+        return found
+    copies = [p for editor in (".antigravity-ide", ".vscode", ".antigravity")
+              for p in (Path.home() / editor / "extensions").glob(
+                  "anthropic.claude-code-*/resources/native-binary/claude.exe")]
+    return str(max(copies, key=lambda p: p.stat().st_mtime)) if copies else None
+
+
+def load_away() -> dict | None:
+    try:
+        return json.loads(AWAY.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def save_away(away: dict) -> None:
+    HOME.mkdir(parents=True, exist_ok=True)
+    AWAY.write_text(json.dumps(away), encoding="utf-8")
+
+
+def start_server(exe: str, folder: str) -> int | None:
+    """Open a Remote Control window for one project; returns its process id."""
+    # Don't pass on the settings of a Claude session we may have been started from.
+    env = {k: v for k, v in os.environ.items()
+           if k == "CLAUDE_CONFIG_DIR" or not k.upper().startswith("CLAUDE")}
+    try:
+        return subprocess.Popen([exe, "remote-control", "--name", Path(folder).name,
+                                 "--spawn", "same-dir"], cwd=folder,
+                                env=env, creationflags=subprocess.CREATE_NEW_CONSOLE).pid
+    except OSError as e:
+        log(f"Could not start Remote Control in {folder}: {e!r}")
+        return None
+
+
+def server_alive(pid: int | None) -> bool:
+    path = process_path(pid) if pid and pid_alive(pid) else None
+    return bool(path) and Path(path).name.lower() == "claude.exe"
+
+
+def tend_away(away: dict, online: bool) -> None:
+    """Restart any Remote Control window that has closed."""
+    exe = find_claude_exe()
+    changed = False
+    for folder, server in away["servers"].items():
+        if server_alive(server.get("pid")) or server.get("failed") or not exe or not online:
+            continue
+        if time.time() - server.get("started", 0) < 60:
+            continue  # wait a minute between attempts
+        name = Path(folder).name
+        if time.time() - server.get("started", 0) < 180:
+            server["failed"] = True
+            notify("Remote Control closed",
+                   f"{name}: the window closed right away. Check it on the laptop.",
+                   high=True, tags=["x"])
+        else:
+            server.update(pid=start_server(exe, folder), started=time.time())
+            log(f"Restarted Remote Control for {name}")
+        changed = True
+    if changed and AWAY.exists():  # don't switch away mode back on if it was just turned off
+        save_away(away)
+
+
+def away_on(folder: str) -> str:
+    """Start away mode for one project. Returns a message saying what happened."""
+    exe = find_claude_exe()
+    if not exe:
+        return "Claude Code wasn't found."
+    away_off()  # only one project at a time
+    name = Path(folder).name
+    save_away({"since": time.time(),
+               "servers": {folder: {"pid": start_server(exe, folder), "started": time.time()}}})
+    notify("Away mode on", f"In the Claude app, open Code. Ready for: {name}", tags=["house"])
+    return f"Away mode is on for {name}. If its window asks a question, type y and press Enter."
+
+
+def away_off() -> str:
+    away = load_away()
+    AWAY.unlink(missing_ok=True)
+    for server in (away or {}).get("servers", {}).values():
+        if server_alive(server.get("pid")):
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(server["pid"])], capture_output=True,
+                           creationflags=subprocess.CREATE_NO_WINDOW)
+    return "Away mode is off." if away else "Away mode was not on."
+
+
+def pick_project() -> None:
+    """A small window: choose one project, then start away mode for it."""
+    import tkinter as tk
+    from tkinter import filedialog, messagebox
+
+    folders = recent_projects()
+    root = tk.Tk()
+    root.title("Agent Babysitter - I'm away")
+    root.attributes("-topmost", True)
+    tk.Label(root, text="Which project do you want to work on from your phone?",
+             padx=16, pady=10).pack()
+    box = tk.Listbox(root, width=50, height=max(4, len(folders)), exportselection=False)
+    for folder in folders:
+        box.insert("end", Path(folder).name)
+    if folders:
+        box.selection_set(0)
+    box.pack(padx=16)
+    tk.Label(root, text="A black window will open. If it asks a question, type y and press Enter.",
+             padx=16, pady=8).pack()
+
+    def start(folder: str) -> None:
+        root.destroy()
+        message = away_on(folder)
+        log(message)
+        if load_away():
+            start_background()
+        else:
+            messagebox.showerror("Agent Babysitter", message)
+
+    def start_selected(event=None) -> None:
+        if box.curselection():
+            start(folders[box.curselection()[0]])
+
+    def other_folder() -> None:
+        folder = filedialog.askdirectory(parent=root, title="Choose a project folder")
+        if folder:
+            start(str(Path(folder)))
+
+    buttons = tk.Frame(root, pady=10)
+    buttons.pack()
+    for text, action in (("Start", start_selected), ("Other folder...", other_folder),
+                         ("Cancel", root.destroy)):
+        tk.Button(buttons, text=text, width=14, command=action).pack(side="left", padx=4)
+    box.bind("<Double-Button-1>", start_selected)
+    root.bind("<Return>", start_selected)
+    root.focus_force()
+    root.mainloop()
+
+
 LID_GUIDS = ("4f971e89-eebd-4455-a8de-9e59040e7347", "5ca83367-6e45-459f-a27b-476b1d01c936")
 
 
@@ -253,7 +541,8 @@ def active_sessions() -> list[dict]:
     now = time.time()
     for f in SESSIONS.glob("*.json"):
         try:
-            if now - f.stat().st_mtime > STALE_SECONDS:
+            limit = ANTIGRAVITY_STALE_SECONDS if f.stem.startswith("ag-") else STALE_SECONDS
+            if now - f.stat().st_mtime > limit:
                 f.unlink(missing_ok=True)
                 log(f"Forgot stale session {f.stem}")
                 continue
@@ -481,15 +770,38 @@ def make_tray(state: dict):
         log("Keep-awake paused from tray" if state["paused"] else "Keep-awake resumed from tray")
         state["wake"].set()
 
+    def toggle_manual(icon, item):
+        on = manual_until() is None
+        set_manual(on)
+        if on:
+            state["paused"] = False
+        state["wake"].set()
+
+    def choose_project(icon, item):
+        # A separate process: the picker window can't share a thread with the tray icon.
+        state["paused"] = False
+        subprocess.Popen([sys.executable, str(SCRIPT), "away", "on"], cwd=str(HOME),
+                         creationflags=subprocess.CREATE_NO_WINDOW)
+
+    def stop_away(icon, item):
+        away_off()
+        state["wake"].set()
+
     def open_log(icon, item):
         os.startfile(LOGFILE)
 
     def quit_app(icon, item):
+        away_off()  # otherwise its windows would reopen the next time the babysitter starts
         state["stop"] = True
         state["wake"].set()
 
     menu = pystray.Menu(
         pystray.MenuItem("Status", show_status, default=True),
+        pystray.MenuItem("I'm away - choose a project...", choose_project),
+        pystray.MenuItem("Turn OFF away mode", stop_away,
+                         enabled=lambda item: load_away() is not None),
+        pystray.MenuItem("Keep awake now", toggle_manual,
+                         checked=lambda item: manual_until() is not None),
         pystray.MenuItem("Allow sleep (pause)", toggle_pause, checked=lambda item: state["paused"]),
         pystray.MenuItem("Open log", open_log),
         pystray.MenuItem("Quit", quit_app),
@@ -500,6 +812,10 @@ def make_tray(state: dict):
 def update_tray(icon, state: dict) -> None:
     if icon is None:
         return
+    away = load_away() is not None
+    if state.get("away") != away:
+        state["away"] = away
+        icon.update_menu()  # so "Turn OFF away mode" becomes clickable
     mode = "paused" if state["paused"] else ("awake" if state["awake"] else "idle")
     if state.get("mode") != mode:
         state["mode"] = mode
@@ -510,11 +826,22 @@ def update_tray(icon, state: dict) -> None:
 # --------------------------------------------------------------------------- background loop
 
 def run(watch: list[str], auto_exit: bool) -> None:
+    HOME.mkdir(parents=True, exist_ok=True)
     existing = babysitter_pid()
     if existing and existing != os.getpid():
-        log(f"Babysitter already running (pid {existing}); not starting another.")
-        return
-    HOME.mkdir(parents=True, exist_ok=True)
+        if auto_exit:
+            log(f"Babysitter already running (pid {existing}); not starting another.")
+            return
+        # A permanent babysitter replaces a temporary or older one.
+        TAKEOVER.write_text(str(os.getpid()))
+        while (other := babysitter_pid()) and other != os.getpid():
+            time.sleep(2)
+            try:
+                if TAKEOVER.read_text() != str(os.getpid()):
+                    return  # an even newer one is waiting; let it take over
+            except OSError:
+                TAKEOVER.write_text(str(os.getpid()))  # ask again
+    TAKEOVER.unlink(missing_ok=True)
     PIDFILE.write_text(str(os.getpid()))
     log(f"Babysitter started (pid {os.getpid()})" + (f", watching {', '.join(watch)}" if watch else ""))
 
@@ -546,11 +873,20 @@ def monitor_loop(watch: list[str], auto_exit: bool, state: dict, icon) -> None:
     battery_alerted = False
     cmd_since = str(int(time.time()))  # only answer commands sent from now on
     offline_since: float | None = None
+    activity = ActivityMonitor()
     try:
         while not state["stop"]:
             cfg = load_config()
             now = time.time()
             table = process_table()
+            if TAKEOVER.exists():
+                log("A newer babysitter is taking over")
+                break
+
+            # Antigravity was closed: its sessions are over.
+            for s in active_sessions():
+                if s.get("app_pid") and s["app_pid"] not in table:
+                    session_file(s["session_id"]).unlink(missing_ok=True)
 
             # Crash detection: the Claude process of a working session has disappeared.
             for s in active_sessions():
@@ -560,18 +896,28 @@ def monitor_loop(watch: list[str], auto_exit: bool, state: dict, icon) -> None:
 
             sessions = active_sessions()
             running = {name.lower() for _, name in table.values()}
-            programs = [w for w in watch if w.lower() in running]
-            busy = bool(sessions or programs)
+            wanted = watch + [w.strip() for w in str(cfg["watch_programs"]).split(",") if w.strip()]
+            programs = [w for w in wanted if w.lower() in running]
+            other = list(programs)
+            away = load_away()
+            if away:
+                tend_away(away, online=offline_since is None)
+                other.append("away mode")
+            if manual_until() is not None:
+                other.append("switched on by you")
+            if cfg["watch_activity"] and activity.update(cfg, now):
+                other.append("computer activity")
+            busy = bool(sessions or other)
             want_awake = busy and not state["paused"]
 
             if want_awake != state["awake"]:
                 set_keep_awake(want_awake)
                 state["awake"] = want_awake
                 if want_awake:
-                    what = [s.get("project", "?") for s in sessions] + programs
-                    log(f"Agent working ({', '.join(what)}) -> keeping PC awake")
+                    what = [s.get("project", "?") for s in sessions] + other
+                    log(f"Busy ({', '.join(what)}) -> keeping PC awake")
                 else:
-                    log("PC may sleep normally again" + (" (paused)" if busy else " - all agents finished"))
+                    log("PC may sleep normally again" + (" (paused)" if busy else " - nothing left to do"))
 
             # Commands from the phone; the same request tells us if the internet works.
             if cfg.get("ntfy_topic"):
@@ -605,7 +951,7 @@ def monitor_loop(watch: list[str], auto_exit: bool, state: dict, icon) -> None:
                 quiet = now - s["last_activity"]
                 if quiet >= stuck_after and sid not in stuck_alerted:
                     stuck_alerted.add(sid)
-                    notify("Claude may be stuck",
+                    notify(f"{s.get('agent', 'Claude')} may be stuck",
                            f"{s.get('project')}: no activity for {format_duration(quiet)}. "
                            "It may be stuck or waiting for you.", high=True, tags=["hourglass"])
                 elif quiet < stuck_after:
@@ -629,7 +975,7 @@ def monitor_loop(watch: list[str], auto_exit: bool, state: dict, icon) -> None:
                 state["text"] = "paused - PC may sleep"
             elif busy:
                 state["text"] = "keeping PC awake (" + ", ".join(
-                    [s.get("project", "?") for s in sessions] + programs) + ")"
+                    [s.get("project", "?") for s in sessions] + other) + ")"
             else:
                 state["text"] = "idle"
             update_tray(icon, state)
@@ -650,15 +996,17 @@ def monitor_loop(watch: list[str], auto_exit: bool, state: dict, icon) -> None:
             icon.stop()
 
 
-def start_background() -> None:
-    """Launch `run --auto-exit` as a hidden, detached process if not already running."""
-    if babysitter_pid():
+def start_background(permanent: bool = False) -> None:
+    """Launch `run` as a hidden, detached process. Unless permanent, it exits when
+    there is nothing to do, and isn't started if one is already running."""
+    if babysitter_pid() and not permanent:
         return
     exe = Path(sys.executable)
     pythonw = exe.with_name("pythonw.exe")
     flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
     subprocess.Popen(
-        [str(pythonw if pythonw.exists() else exe), str(SCRIPT), "run", "--auto-exit"],
+        [str(pythonw if pythonw.exists() else exe), str(APP_SCRIPT if permanent else SCRIPT), "run",
+         *([] if permanent else ["--auto-exit"])],
         creationflags=flags, close_fds=True,
         cwd=str(HOME),  # don't hold a project folder open, which would stop it being renamed
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -738,6 +1086,127 @@ def hook(event: str) -> None:
         log(f"Hook '{event}' error: {e!r}")
 
 
+def find_antigravity_ancestor() -> int | None:
+    table = process_table()
+    pid = os.getpid()
+    for _ in range(8):
+        pid = table.get(pid, (0, ""))[0]
+        if not pid or pid not in table:
+            return None
+        if table[pid][1].lower().startswith(("antigravity", "language_server")):
+            return pid
+    return None
+
+
+def antigravity_hook(event: str) -> None:
+    """Called by Antigravity, which expects a JSON answer. Must never fail or block it."""
+    try:
+        raw = (sys.stdin.read() if sys.stdin else "").lstrip("\ufeff")
+        data = json.loads(raw) if raw.strip() else {}
+        sid = "ag-" + str(data.get("conversationId") or "unknown")
+        session = read_session(sid)
+
+        if event == "stop":
+            if data.get("fullyIdle") is False:  # background tasks still running
+                return
+            session_file(sid).unlink(missing_ok=True)
+            if session:
+                took = time.time() - float(session.get("started_ts", time.time()))
+                if data.get("terminationReason") == "ERROR":
+                    notify("Antigravity stopped with an error", f"{session['project']}: "
+                           f"{str(data.get('error') or 'unknown error')[:200]}", high=True, tags=["x"])
+                elif took >= float(load_config()["notify_after_minutes"]) * 60:
+                    notify("Antigravity finished", f"{session['project']}: task finished after "
+                           f"{format_duration(took)}.", tags=["white_check_mark"])
+            return
+
+        if session is None:
+            paths = data.get("workspacePaths") or []
+            session = {
+                "session_id": sid, "agent": "Antigravity",
+                "project": Path(paths[0]).name if paths else "Antigravity",
+                "started": datetime.now().isoformat(timespec="seconds"),
+                "started_ts": time.time(), "app_pid": find_antigravity_ancestor(),
+            }
+        if event == "ping":
+            session["steps"] = int(session.get("steps", 0)) + 1
+            session["last_tool"] = str((data.get("toolCall") or {}).get("name") or "")
+        write_session(session)
+        start_background()
+    except Exception as e:  # noqa: BLE001 - a hook must never crash
+        log(f"Antigravity hook '{event}' error: {e!r}")
+    finally:
+        print(json.dumps({"decision": "stop"} if event == "stop" else {}))
+
+
+ANTIGRAVITY_HOOKS = Path.home() / ".gemini" / "config" / "hooks.json"
+ANTIGRAVITY_WRAPPER = HOME / "app" / "antigravity-hook.cmd"
+ANTIGRAVITY_NAME = "agent-babysitter"
+
+
+def install_antigravity(uninstall: bool = False) -> None:
+    if not uninstall and not (Path.home() / ".gemini").is_dir():
+        return  # Antigravity isn't installed
+    if uninstall and not ANTIGRAVITY_HOOKS.exists():
+        return
+    hooks = load_settings(ANTIGRAVITY_HOOKS)
+    backup = ANTIGRAVITY_HOOKS.with_name("hooks.json.babysitter-backup")
+    if ANTIGRAVITY_HOOKS.exists() and not backup.exists():
+        shutil.copy2(ANTIGRAVITY_HOOKS, backup)
+    hooks.pop(ANTIGRAVITY_NAME, None)
+    if not uninstall:
+        # A small .cmd file avoids quoting problems with the way Windows runs hook commands.
+        python = Path(sys.executable).with_name("python.exe")
+        ANTIGRAVITY_WRAPPER.parent.mkdir(parents=True, exist_ok=True)
+        ANTIGRAVITY_WRAPPER.write_text(
+            "@echo off\n"
+            f'if exist "{APP_SCRIPT}" "{python}" "{APP_SCRIPT}" antigravity %1\n',
+            encoding="mbcs")
+        path = str(ANTIGRAVITY_WRAPPER)
+        path = f'"{path}"' if " " in path else path
+
+        def handler(action: str) -> dict:
+            return {"type": "command", "command": f"{path} {action}", "timeout": 10}
+
+        hooks[ANTIGRAVITY_NAME] = {
+            "PreInvocation": [handler("start")],
+            "PostToolUse": [{"matcher": "*", "hooks": [handler("ping")]}],
+            "Stop": [handler("stop")],
+        }
+    ANTIGRAVITY_HOOKS.parent.mkdir(parents=True, exist_ok=True)
+    ANTIGRAVITY_HOOKS.write_text(json.dumps(hooks, indent=2) + "\n", encoding="utf-8")
+    print(("Removed" if uninstall else "Installed") + f" Antigravity hooks in {ANTIGRAVITY_HOOKS}")
+
+
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+RUN_NAME = "AgentBabysitter"
+
+
+def autostart_enabled() -> bool:
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as key:
+            winreg.QueryValueEx(key, RUN_NAME)
+        return True
+    except OSError:
+        return False
+
+
+def set_autostart(on: bool) -> None:
+    import winreg
+    if on:
+        if not APP_SCRIPT.is_file():
+            sys.exit("Run install-hooks first.")
+        pythonw = Path(sys.executable).with_name("pythonw.exe")
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
+            winreg.SetValueEx(key, RUN_NAME, 0, winreg.REG_SZ, f'"{pythonw}" "{APP_SCRIPT}" run')
+        start_background(permanent=True)
+    elif autostart_enabled():
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
+            winreg.DeleteValue(key, RUN_NAME)
+    print(f"Start with Windows: {'on' if on else 'off'}")
+
+
 HOOK_EVENTS = {
     "UserPromptSubmit": "start",    # you sent a prompt -> agent starts working
     "PostToolUse": "ping",          # agent used a tool -> still working
@@ -802,6 +1271,13 @@ def install_hooks(path: Path, uninstall: bool = False) -> None:
                 group = {"matcher": "*", **group}
             hooks.setdefault(event, []).append(group)
 
+    if path == default_settings_path():  # not when testing with --settings
+        install_antigravity(uninstall)
+        if uninstall:
+            away_off()
+            set_autostart(False)
+            set_manual(False)
+
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
     print(("Removed" if uninstall else "Installed") + f" Agent Babysitter hooks in {path}")
@@ -831,6 +1307,10 @@ def hook_interpreter(path: Path) -> str | None:
 
 # --------------------------------------------------------------------------- status / check
 
+def cfg_bool(key: str) -> bool:
+    return bool(load_config()[key])
+
+
 def status() -> None:
     pid = babysitter_pid()
     print(f"Babysitter: {'running (pid ' + str(pid) + ')' if pid else 'not running'}")
@@ -842,7 +1322,13 @@ def status() -> None:
             print(f"  - {s.get('project')}  (started {s.get('started')}, {s.get('steps', 0)} steps, "
                   f"last activity {ago}s ago)")
     else:
-        print("No agents working. The PC can sleep normally.")
+        print("No agents working.")
+    if manual_until() is not None:
+        print("Keep awake: switched ON by you")
+    away = load_away()
+    print("Away mode: " + ("ON for " + ", ".join(Path(f).name for f in away["servers"]) if away else "off"))
+    print(f"Watch CPU/network activity: {'on' if cfg_bool('watch_activity') else 'off'}")
+    print(f"Start with Windows: {'on' if autostart_enabled() else 'off'}")
     cfg = load_config()
     print(f"Phone alerts: {'ON (topic ' + cfg['ntfy_topic'] + ')' if cfg['ntfy_topic'] else 'off - run setup-phone'}")
     if cfg["ntfy_topic"]:
@@ -878,6 +1364,14 @@ def check(fix_lid: bool) -> None:
     hook_python = hook_interpreter(default_settings_path())
     row(bool(hook_python), "Connected to Claude Code",
         "run: python babysitter.py install-hooks  (then open a NEW Claude Code session)")
+
+    if (Path.home() / ".gemini").is_dir():
+        try:
+            connected = ANTIGRAVITY_NAME in load_settings(ANTIGRAVITY_HOOKS)
+        except (OSError, ValueError):
+            connected = False
+        row(connected, "Connected to Antigravity", "run: python babysitter.py install-hooks")
+    row(None, f"Watch CPU/network activity is {'ON' if cfg['watch_activity'] else 'OFF'}")
 
     if cfg["ntfy_topic"]:
         try:
@@ -939,6 +1433,18 @@ def main(argv: list[str] | None = None) -> None:
     h = sub.add_parser("hook", help="(used by Claude Code hooks)")
     h.add_argument("event", choices=["start", "ping", "stop", "end", "attention"])
 
+    ag = sub.add_parser("antigravity", help="(used by Antigravity hooks)")
+    ag.add_argument("event", choices=["start", "ping", "stop"])
+
+    aw = sub.add_parser("away", help="stay awake and accept work from your phone")
+    aw.add_argument("value", choices=["on", "off"])
+    aw.add_argument("--project", help="project folder (without it, a window lets you choose)")
+    k = sub.add_parser("keep-awake", help="stay awake until switched off")
+    k.add_argument("--hours", type=float, default=0, help="switch off by itself after this long")
+    sub.add_parser("allow-sleep", help="turn keep-awake off")
+    a = sub.add_parser("autostart", help="start in the tray with Windows")
+    a.add_argument("value", choices=["on", "off"])
+
     for name in ("install-hooks", "uninstall-hooks"):
         s = sub.add_parser(name)
         s.add_argument("--settings", type=Path, default=default_settings_path())
@@ -962,6 +1468,25 @@ def main(argv: list[str] | None = None) -> None:
         run(args.watch, args.auto_exit)
     elif args.cmd == "hook":
         hook(args.event)
+    elif args.cmd == "antigravity":
+        antigravity_hook(args.event)
+    elif args.cmd == "away":
+        if args.value == "off":
+            print(away_off())
+        elif args.project:
+            print(away_on(str(Path(args.project).resolve())))
+            start_background()
+        else:
+            pick_project()
+    elif args.cmd == "keep-awake":
+        set_manual(True, args.hours)
+        start_background()
+        print(f"Keeping the PC awake {f'for {args.hours:g} h' if args.hours else 'until allow-sleep'}.")
+    elif args.cmd == "allow-sleep":
+        set_manual(False)
+        print("Keep-awake switched off.")
+    elif args.cmd == "autostart":
+        set_autostart(args.value == "on")
     elif args.cmd == "install-hooks":
         install_hooks(args.settings)
     elif args.cmd == "uninstall-hooks":
