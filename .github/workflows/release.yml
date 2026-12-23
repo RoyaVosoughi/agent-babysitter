@@ -1,0 +1,149 @@
+# Builds the installer from this repository, on GitHub's own computers.
+# A tag such as v0.5.0: build, sign (once SignPath is set up), test, and prepare a draft release.
+# Started by hand: the same without signing and without a release, to try the build.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 350  # signing waits for a manual approval
+    env:
+      SIGN: ${{ github.ref_type == 'tag' && vars.SIGNPATH_ORGANIZATION_ID != '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - name: Read the version
+        id: version
+        shell: pwsh
+        run: |
+          $version = [regex]::Match((Get-Content babysitter.py -Raw), '(?m)^VERSION = "(.+?)"').Groups[1].Value
+          if ($env:GITHUB_REF_TYPE -eq "tag" -and $env:GITHUB_REF_NAME -ne "v$version") {
+            throw "The tag is $env:GITHUB_REF_NAME, but VERSION in babysitter.py is $version."
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+      - name: Install the build tools
+        shell: pwsh
+        env:
+          INNO_URL: https://github.com/jrsoftware/issrc/releases/download/is-6_7_3/innosetup-6.7.3.exe
+          INNO_SHA256: 9c73c3bae7ed48d44112a0f48e66742c00090bdb5bef71d9d3c056c66e97b732
+        run: |
+          python -m pip install --disable-pip-version-check --require-hashes --only-binary :all: -r installer/requirements.txt
+          if ($LASTEXITCODE) { throw "pip failed" }
+          $file = "$env:RUNNER_TEMP\innosetup.exe"
+          curl.exe -sSfL -o $file $env:INNO_URL
+          if ((Get-FileHash $file).Hash -ne $env:INNO_SHA256) { throw "Inno Setup has the wrong checksum" }
+          $process = Start-Process $file "/VERYSILENT /SUPPRESSMSGBOXES /CURRENTUSER /PORTABLE=1 /DIR=$env:RUNNER_TEMP\inno" -PassThru -Wait
+          if ($process.ExitCode) { throw "Inno Setup was not installed" }
+      - name: Build the app
+        shell: pwsh
+        run: ./installer/build.ps1 -Step App
+
+      - name: Upload the app for signing
+        if: env.SIGN == 'true'
+        id: app
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-app
+          path: dist/AgentBabysitter/*.exe
+          if-no-files-found: error
+          retention-days: 5
+      - name: Sign the app
+        if: env.SIGN == 'true'
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: agent-babysitter
+          signing-policy-slug: release-signing
+          artifact-configuration-slug: app
+          github-artifact-id: ${{ steps.app.outputs.artifact-id }}
+          wait-for-completion-timeout-in-seconds: 9000
+          output-artifact-directory: dist/AgentBabysitter
+          parameters: |
+            version: ${{ toJSON(steps.version.outputs.version) }}
+
+      - name: Build the installer
+        shell: pwsh
+        run: ./installer/build.ps1 -Step Installer -InnoSetup "$env:RUNNER_TEMP\inno\ISCC.exe"
+
+      - name: Upload the installer for signing
+        if: env.SIGN == 'true'
+        id: installer
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-installer
+          path: dist/AgentBabysitter-Setup.exe
+          if-no-files-found: error
+          retention-days: 5
+      - name: Sign the installer
+        if: env.SIGN == 'true'
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: agent-babysitter
+          signing-policy-slug: release-signing
+          artifact-configuration-slug: installer
+          github-artifact-id: ${{ steps.installer.outputs.artifact-id }}
+          wait-for-completion-timeout-in-seconds: 9000
+          output-artifact-directory: dist
+          parameters: |
+            version: ${{ toJSON(steps.version.outputs.version) }}
+      - name: Check the signatures
+        if: env.SIGN == 'true'
+        shell: pwsh
+        run: |
+          foreach ($file in "dist\AgentBabysitter-Setup.exe", "dist\AgentBabysitter\AgentBabysitter.exe", "dist\AgentBabysitter\babysitter-cli.exe") {
+            $signature = Get-AuthenticodeSignature $file
+            "$file  $($signature.Status)  $($signature.SignerCertificate.Subject)"
+            if ($signature.Status -ne "Valid") { throw "$file is not signed correctly" }
+          }
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: installer
+          path: dist/AgentBabysitter-Setup.exe
+          if-no-files-found: error
+
+  test:
+    needs: build
+    uses: ./.github/workflows/test-installer.yml
+    with:
+      artifact: installer
+
+  release:
+    needs: [build, test]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: installer
+      - name: Prepare a draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          {
+            echo "Write here what is new."
+            echo
+            echo "---"
+            echo
+            echo "[Code signing policy](https://github.com/$GH_REPO#code-signing-policy) · [Privacy policy](https://github.com/$GH_REPO/blob/main/PRIVACY.md)"
+            echo
+            echo "SHA-256 of AgentBabysitter-Setup.exe: \`$(sha256sum AgentBabysitter-Setup.exe | cut -d' ' -f1)\`"
+          } > notes.md
+          gh release create "$GITHUB_REF_NAME" AgentBabysitter-Setup.exe --draft --verify-tag --title "$GITHUB_REF_NAME" --notes-file notes.md

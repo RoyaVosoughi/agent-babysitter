@@ -26,13 +26,18 @@ if errorlevel 1 goto :failed
 python babysitter.py desktop-icon on
 
 echo.
-echo  [3/4] Phone alerts...
+echo  [3/4] Phone alerts ^(optional^)
+echo        They go through the public ntfy.sh service and include your project folder name
+echo        and short step descriptions.
+choice /m "       Turn on phone alerts"
+if errorlevel 2 goto :check
 python babysitter.py setup-phone
 echo.
 echo  Subscribe to the topic above in the ntfy app, then press any key to send a test alert.
 pause >nul
 python babysitter.py test-notify
 
+:check
 echo.
 echo  [4/4] Checking everything...
 echo.

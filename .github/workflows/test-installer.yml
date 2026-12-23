@@ -1,6 +1,12 @@
-# Tests the published installer on new, temporary Windows computers without Python.
+# Tests an installer on new, temporary Windows computers without Python: a published release,
+# or (called by release.yml) one that was just built.
 name: Test installer
 on:
+  workflow_call:
+    inputs:
+      artifact:
+        type: string
+        required: true
   workflow_dispatch:
     inputs:
       tag:
@@ -21,7 +27,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Remove Python
         shell: pwsh
         run: |
@@ -32,14 +40,25 @@ jobs:
           "PATH=$($keep -join ';')" >> $env:GITHUB_ENV
           Remove-Item C:\hostedtoolcache\windows\Python, C:\Windows\py.exe, C:\Windows\pyw.exe -Recurse -Force -ErrorAction SilentlyContinue
           exit 0
-      - name: Download, install, use, update, uninstall
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: inputs.artifact
+        with:
+          name: ${{ inputs.artifact }}
+          path: ${{ runner.temp }}/new
+      - name: Get the installer
         shell: pwsh
         run: |
-          curl.exe -sSfL -o "$env:RUNNER_TEMP\setup.exe" $env:URL
+          if (Test-Path "$env:RUNNER_TEMP\new") { Copy-Item "$env:RUNNER_TEMP\new\AgentBabysitter-Setup.exe" "$env:RUNNER_TEMP\setup.exe" }
+          else { curl.exe -sSfL -o "$env:RUNNER_TEMP\setup.exe" $env:URL }
+          if (-not (Test-Path "$env:RUNNER_TEMP\setup.exe")) { throw "No installer" }
+      - name: Install, use, update, uninstall
+        shell: pwsh
+        run: |
           (Get-FileHash "$env:RUNNER_TEMP\setup.exe").Hash
           $env:KEEP_COPY = "$env:RUNNER_TEMP\installed"
           ./installer/test-install.ps1 -Setup "$env:RUNNER_TEMP\setup.exe"
-      - uses: actions/upload-artifact@v4
+          Copy-Item "$env:RUNNER_TEMP\setup.exe" $env:KEEP_COPY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: matrix.os == 'windows-2025'
         with:
           name: installed
@@ -47,19 +66,17 @@ jobs:
           retention-days: 1
   antivirus:
     needs: windows
-    if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: installed
           path: installed
       - name: Scan with ClamAV
         run: |
-          curl -sSfL -o setup.exe "$URL"
           sudo apt-get update -qq && sudo apt-get install -y -qq clamav > /dev/null
           sudo systemctl stop clamav-freshclam || true
           sudo freshclam --quiet
           clamscan --version
-          clamscan --infected --recursive setup.exe installed
+          clamscan --infected --recursive installed

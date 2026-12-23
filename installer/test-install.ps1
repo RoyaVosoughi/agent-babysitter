@@ -42,9 +42,13 @@ Test-Step "icon opens the main window" {
     Start-Process $icon
     Wait-For { Get-Process AgentBabysitter -ErrorAction SilentlyContinue | Where-Object MainWindowTitle -Like "*Status and settings*" }
 }
-Test-Step "phone window opens" {
-    Start-Process "$app\AgentBabysitter.exe" "setup --language fa"
-    Wait-For { (Get-Content "$data\config.json" -Raw -ErrorAction SilentlyContinue) -match '"ntfy_topic": "babysitter-' }
+Test-Step "last-steps window opens" {
+    Start-Process "$app\AgentBabysitter.exe" "setup --language en"
+    Wait-For { Get-Process AgentBabysitter -ErrorAction SilentlyContinue | Where-Object MainWindowTitle -Like "*- Install" }
+}
+Test-Step "phone alerts stay off without a yes" {
+    Start-Sleep 4
+    (Get-Content "$data\config.json" -Raw | ConvertFrom-Json).ntfy_topic -eq ""
 }
 Test-Step "update while it is running" { (Invoke-Setup $Setup "/LANG=fa") -eq 0 -and (Test-Path $cli) }
 if ($env:KEEP_COPY) { Copy-Item $app $env:KEEP_COPY -Recurse }

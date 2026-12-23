@@ -22,7 +22,7 @@ Give Claude Code a long task, then walk away. Agent Babysitter:
 ## Before you install
 
 - It changes your Claude Code settings (`~\.claude\settings.json`) and runs in **all** your projects. Your settings are backed up first.
-- Alerts are sent through the public ntfy.sh service. They include your project folder name and short step descriptions.
+- Phone alerts are optional and off until you turn them on. They go through the public ntfy.sh service and include your project folder name and short step descriptions. See the [privacy policy](PRIVACY.md).
 - You can uninstall it at any time, see [Uninstall](#uninstall).
 
 ## Install
@@ -46,9 +46,9 @@ For people who already have [Python](https://www.python.org/downloads/) 3.10 or 
    - installs the tray icon libraries
    - connects to Claude Code
    - adds an **Agent Babysitter** icon to your desktop
-   - turns on phone alerts and sends a test alert
+   - asks if you want phone alerts
    - runs the checklist
-4. On your phone, open **ntfy**, tap **+**, and subscribe to the topic name the installer shows.
+4. If you turned on phone alerts: on your phone, open **ntfy**, tap **+**, and subscribe to the topic name the installer shows.
 5. Open a **new** Claude Code session.
 
 For the Persian version, double-click **`install-fa.bat`** instead. It opens an installer window in Persian.
@@ -192,12 +192,23 @@ Files are in `~\.agent-babysitter\`: `config.json`, `babysitter.log`.
 - **If the internet drops,** Claude Code retries by itself. If it gives up, you get the "Internet was down" alert, but the babysitter can't type into an open session to continue it.
 - Windows only.
 
+## Code signing policy
+
+Releases are not signed yet. The project is preparing to use free code signing provided by [SignPath.io](https://signpath.io), with a certificate by [SignPath Foundation](https://signpath.org). This is not approved yet.
+
+- **Source and build:** the installer is built from this repository on GitHub's own computers, see [release.yml](.github/workflows/release.yml).
+- **Author and reviewer:** [Roya Vosoughi](https://github.com/RoyaVosoughi). Changes proposed by other people are reviewed before they are added.
+- **Approver:** [Roya Vosoughi](https://github.com/RoyaVosoughi). Every release is approved by hand before it is signed.
+- **Privacy policy:** [PRIVACY.md](PRIVACY.md)
+
 ## Build the installer
 
-Install [Inno Setup 6](https://jrsoftware.org/isinfo.php), then:
+Releases are built by GitHub: a new tag such as `v0.5.0` builds the installer, tests it on clean Windows computers and prepares a draft release.
+
+To build it on your own PC, install [Inno Setup 6](https://jrsoftware.org/isinfo.php), then:
 
 ```powershell
-pip install pyinstaller pystray pillow
+pip install -r installer\requirements.txt
 powershell -ExecutionPolicy Bypass -File installer\build.ps1
 ```
 

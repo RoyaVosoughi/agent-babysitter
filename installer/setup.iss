@@ -38,8 +38,8 @@ Name: "fa"; MessagesFile: "compiler:Default.isl,Farsi.isl"; InfoBeforeFile: "abo
 [CustomMessages]
 en.Connecting=Connecting to Claude Code...
 fa.Connecting=در حال اتصال به Claude Code...
-en.ConnectPhone=Connect my phone and finish
-fa.ConnectPhone=وصل کردن گوشی و پایان نصب
+en.ConnectPhone=Show the last steps (phone alerts are optional)
+fa.ConnectPhone=نمایش مراحل آخر (هشدارهای گوشی اختیاری است)
 
 [InstallDelete]
 ; Files of an older version

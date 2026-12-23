@@ -56,7 +56,7 @@ from ctypes import wintypes
 from datetime import datetime
 from pathlib import Path
 
-VERSION = "0.4.1"
+VERSION = "0.5.0"
 
 HOME = Path(os.environ.get("AGENT_BABYSITTER_HOME", Path.home() / ".agent-babysitter"))
 SESSIONS = HOME / "sessions"
@@ -292,6 +292,14 @@ PERSIAN = {
     "Restart Claude once if it closes in the middle of a task":
         "اگر Claude وسط کار بسته شد، یک بار دوباره اجرا شود",
     "Turn on phone alerts": "روشن کردن هشدارهای گوشی",
+    "Turn off": "خاموش کردن",
+    "Turn off phone alerts? If you turn them on again, you get a new name.":
+        "هشدارهای گوشی خاموش شود؟ اگر دوباره روشن کنید، یک نام جدید می‌گیرید.",
+    "Phone alerts (optional)": "هشدارهای گوشی (اختیاری)",
+    "Get a message on your phone when Claude finishes or needs you. The messages go through the "
+    "public ntfy.sh service and include your project folder name and short step descriptions.":
+        "وقتی کار Claude تمام شود یا به شما نیاز داشته باشد، پیامی روی گوشی می‌گیرید. پیام‌ها از سرویس "
+        "عمومی ntfy.sh فرستاده می‌شوند و نام پوشهٔ پروژه و توضیح کوتاهی از مراحل کار در آن‌ها هست.",
     "In the ntfy app on your phone, tap + and enter this name:":
         "در برنامهٔ ntfy روی گوشی، دکمهٔ + را بزنید و این نام را وارد کنید:",
     "That did not work": "انجام نشد",
@@ -326,6 +334,10 @@ PERSIAN = {
     "Sending failed. Check your internet connection.": "ارسال نشد. اتصال اینترنت را بررسی کنید.",
     "Last step: open a NEW Claude Code session.": "قدم آخر: یک گفتگوی جدید در Claude Code باز کنید.",
 }
+
+PHONE_NOTICE = (  # shown before phone alerts are turned on: nothing is sent without a yes
+    "Get a message on your phone when Claude finishes or needs you. The messages go through the "
+    "public ntfy.sh service and include your project folder name and short step descriptions.")
 
 terminal_only = False  # set by commands whose translated text would end up in the terminal
 
@@ -2274,6 +2286,14 @@ def app_window() -> None:
 
             button(line, t("Copy"), copy).pack(side=side, padx=6)
             button(line, t("Send a test alert"), test).pack(side=side)
+
+            def turn_off() -> None:
+                if messagebox.askyesno("Agent Babysitter", rtl(t(
+                        "Turn off phone alerts? If you turn them on again, you get a new name."))):
+                    save_config({**load_config(), "ntfy_topic": ""})
+                    build()
+
+            button(line, t("Turn off"), turn_off).pack(side=side, padx=6)
             result = label(body, t("Keep this name private. Anyone who knows it can read your alerts."),
                            small, grey)
         else:
@@ -2281,6 +2301,7 @@ def app_window() -> None:
                 setup_phone(None)
                 build()
 
+            label(body, t(PHONE_NOTICE), small, grey)
             button(body, t("Turn on phone alerts"), turn_on).pack(anchor=anchor, pady=4)
 
         languages = tk.Frame(body, bg="white", pady=8)
@@ -2330,11 +2351,13 @@ def setup_window(lang: str | None) -> None:
     body.pack(fill="both")
     results: queue.Queue = queue.Queue()
 
-    def label(text: str, font: tuple = normal, color: str = "black") -> tk.Label:
-        widget = tk.Label(body, text=rtl_wrap(text, font, 460), font=font, fg=color, bg="white",
+    def label(text: str, font: tuple = normal, color: str = "black", parent=body) -> tk.Label:
+        widget = tk.Label(parent, text=rtl_wrap(text, font, 460), font=font, fg=color, bg="white",
                           anchor=anchor, justify=justify, wraplength=0 if right else 460, pady=2)
         widget.pack(fill="x")
         return widget
+
+    add_label = label
 
     def done(text: str) -> None:
         # The tick has its own label: next to Persian text it would mix up the word order.
@@ -2355,7 +2378,6 @@ def setup_window(lang: str | None) -> None:
             install_hooks(default_settings_path())
             results.put(("hooks", True))
             results.put(("icon", set_desktop_icon(True)))
-            setup_phone(None)
             results.put(("done", True))
         except Exception as e:  # noqa: BLE001 - show every failure in the window
             log(f"Setup failed: {e!r}")
@@ -2380,9 +2402,9 @@ def setup_window(lang: str | None) -> None:
             else:
                 label(t("Could not add the desktop icon. Everything else still works."), color=grey)
         elif step == "done":
-            done(t("Phone alerts"))
             banner.configure(text=t("Installed"), bg=green)
-            show_phone()
+            show_phone() if load_config()["ntfy_topic"] else ask_phone()
+            show_end()
             return
         else:
             banner.configure(text=t("Installation failed"), bg=red)
@@ -2392,13 +2414,30 @@ def setup_window(lang: str | None) -> None:
             return
         root.after(100, wait)
 
+    phone = tk.Frame(root, bg="white", padx=20)
+    phone.pack(fill="both")
+
+    def ask_phone() -> None:
+        label(t("Phone alerts (optional)"), ("Segoe UI", 12, "bold"), parent=phone)
+        label(t(PHONE_NOTICE), parent=phone)
+
+        def turn_on() -> None:
+            setup_phone(None)
+            for child in phone.winfo_children():
+                child.destroy()
+            show_phone()
+
+        tk.Button(phone, text=rtl(t("Turn on phone alerts")), width=24, command=turn_on).pack(pady=6)
+
     def show_phone() -> None:
+        def label(text: str, font: tuple = normal, color: str = "black") -> None:
+            add_label(text, font, color, parent=phone)
+
         topic = load_config()["ntfy_topic"]
-        label("")
         label(t("Now connect your phone:"), ("Segoe UI", 12, "bold"))
         label(t("1. Install the free ntfy app on your phone (Google Play or App Store)."))
         label(t("2. In the app, tap + and enter exactly this name:"))
-        line = tk.Frame(body, bg="white", pady=4)
+        line = tk.Frame(phone, bg="white", pady=4)
         line.pack()
         name = tk.Entry(line, width=30, font=("Consolas", 13), justify="center")
         name.insert(0, topic)
@@ -2421,13 +2460,17 @@ def setup_window(lang: str | None) -> None:
                 t("Sent! Check your phone.") if ok
                 else t("Sending failed. Check your internet connection.")))
 
-        tk.Button(body, text=t("Send a test alert"), width=24, command=test).pack(pady=4)
-        result = tk.Label(body, bg="white", font=normal)
+        tk.Button(phone, text=t("Send a test alert"), width=24, command=test).pack(pady=4)
+        result = tk.Label(phone, bg="white", font=normal)
         result.pack()
-        label(t("Last step: open a NEW Claude Code session."), ("Segoe UI", 12, "bold"))
+
+    def show_end() -> None:
+        end = tk.Frame(root, bg="white", padx=20, pady=8)
+        end.pack(fill="both")
+        label(t("Last step: open a NEW Claude Code session."), ("Segoe UI", 12, "bold"), parent=end)
         if desktop_shortcut().exists():
-            label(t("To open the app later, double-click its icon on the desktop."))
-        buttons = tk.Frame(body, bg="white", pady=8)
+            label(t("To open the app later, double-click its icon on the desktop."), parent=end)
+        buttons = tk.Frame(end, bg="white", pady=8)
         buttons.pack()
         tk.Button(buttons, text=rtl(t("Can I leave now?")), width=20,
                   command=open_check_window).pack(side=side, padx=4)
