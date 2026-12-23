@@ -20,6 +20,7 @@ How it works
 Commands
 --------
   python babysitter.py check [--fix-lid] is everything ready before I leave?
+  python babysitter.py check --window    the same, as a green or red window
   python babysitter.py status            what is being watched right now
   python babysitter.py set KEY VALUE     change a setting (e.g. set auto_resume on)
   python babysitter.py setup-phone       turn on phone alerts
@@ -46,6 +47,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 from ctypes import wintypes
 from datetime import datetime
@@ -58,6 +60,7 @@ LOGFILE = HOME / "babysitter.log"
 CONFIG = HOME / "config.json"
 MANUAL = HOME / "keep-awake.json"   # exists while the manual "keep awake" switch is on
 TAKEOVER = HOME / "takeover"        # a newer babysitter asks the running one to leave
+PAUSED = HOME / "paused"            # exists while keep-awake is paused from the tray
 AWAY = HOME / "away.json"           # exists while "I'm away" is on
 
 POLL_SECONDS = 10           # how often the background process checks
@@ -777,6 +780,11 @@ def make_tray(state: dict):
             state["paused"] = False
         state["wake"].set()
 
+    def can_i_leave(icon, item):
+        # A separate process, for the same reason as the project picker below.
+        subprocess.Popen([sys.executable, str(SCRIPT), "check", "--window"], cwd=str(HOME),
+                         creationflags=subprocess.CREATE_NO_WINDOW)
+
     def choose_project(icon, item):
         # A separate process: the picker window can't share a thread with the tray icon.
         state["paused"] = False
@@ -796,6 +804,7 @@ def make_tray(state: dict):
         state["wake"].set()
 
     menu = pystray.Menu(
+        pystray.MenuItem("Can I leave now?", can_i_leave),
         pystray.MenuItem("Status", show_status, default=True),
         pystray.MenuItem("I'm away - choose a project...", choose_project),
         pystray.MenuItem("Turn OFF away mode", stop_away,
@@ -910,6 +919,11 @@ def monitor_loop(watch: list[str], auto_exit: bool, state: dict, icon) -> None:
             busy = bool(sessions or other)
             want_awake = busy and not state["paused"]
 
+            if state["paused"]:  # lets the "Can I leave now?" window know
+                PAUSED.touch()
+            else:
+                PAUSED.unlink(missing_ok=True)
+
             if want_awake != state["awake"]:
                 set_keep_awake(want_awake)
                 state["awake"] = want_awake
@@ -992,6 +1006,7 @@ def monitor_loop(watch: list[str], auto_exit: bool, state: dict, icon) -> None:
     finally:
         set_keep_awake(False)
         state["awake"] = False
+        PAUSED.unlink(missing_ok=True)
         if icon is not None:
             icon.stop()
 
@@ -1055,6 +1070,7 @@ def hook(event: str) -> None:
                 session["steps"] = int(session.get("steps", 0)) + 1
                 session["last_tool"] = str(data.get("tool_name") or "")
                 session["last_desc"] = str(desc)[:80] if desc else ""
+                session.pop("waiting", None)
                 write_session(session)
 
         elif event == "stop":
@@ -1078,9 +1094,12 @@ def hook(event: str) -> None:
             kind = str(data.get("notification_type") or "")
             if kind == "idle_prompt" or "waiting for your input" in message.lower():
                 return  # already covered by the "finished" alert
-            if f.exists():
-                os.utime(f)
-            notify("Claude needs you", f"{project_name(data, read_session(sid))}: {message}",
+            session = read_session(sid)
+            if session is not None:
+                if kind == "permission_prompt" or "permission" in message.lower():
+                    session["waiting"] = True  # "Can I leave now?" shows this until the next step
+                write_session(session)
+            notify("Claude needs you", f"{project_name(data, session)}: {message}",
                    high=True, tags=["warning"])
     except Exception as e:  # noqa: BLE001 - a hook must never crash
         log(f"Hook '{event}' error: {e!r}")
@@ -1340,80 +1359,231 @@ def status() -> None:
     print(f"Log: {LOGFILE}")
 
 
-def check(fix_lid: bool) -> None:
-    """Pre-departure checklist."""
+RESTART_KEYS = (r"SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired",
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending")
+
+
+def windows_restart_waiting() -> bool:
+    """True if Windows has installed an update and is waiting to restart."""
+    import winreg
+    for key in RESTART_KEYS:  # these keys only exist while a restart is waiting
+        try:
+            winreg.CloseKey(winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key))
+            return True
+        except OSError:
+            continue
+    return False
+
+
+def internet_works(cfg: dict) -> bool:
+    try:
+        if cfg["ntfy_topic"]:
+            fetch_commands(cfg, "1s")
+        else:
+            urllib.request.urlopen("https://api.anthropic.com", timeout=5).close()
+    except urllib.error.HTTPError:
+        return True  # a server answered, so the internet works
+    except Exception:  # noqa: BLE001
+        return False
+    return True
+
+
+def fix_lid_setting() -> None:
+    for args in (["powercfg", "/setacvalueindex", "SCHEME_CURRENT", *LID_GUIDS, "0"],
+                 ["powercfg", "/setactive", "SCHEME_CURRENT"]):
+        subprocess.run(args, creationflags=subprocess.CREATE_NO_WINDOW)
+
+
+def departure_checks() -> list[dict]:
+    """Everything that could stop the work while you are out.
+
+    ok: True = fine, False = fix it before you leave, None = good to know.
+    button: optional (text, function) that helps to fix it.
+    """
     cfg = load_config()
-    problems = 0
+    rows: list[dict] = []
 
-    def row(ok: bool | None, text: str, fix: str = "") -> None:
-        nonlocal problems
-        mark = {True: "[ OK ]", False: "[FIX ]", None: "[ -- ]"}[ok]
-        print(f"{mark} {text}")
-        if ok is False:
-            problems += 1
-            if fix:
-                print(f"         -> {fix}")
+    def row(ok: bool | None, text: str, fix: str = "", button: tuple | None = None) -> None:
+        rows.append({"ok": ok, "text": text, "fix": fix, "button": button})
 
-    if fix_lid:
-        for args in (["powercfg", "/setacvalueindex", "SCHEME_CURRENT", *LID_GUIDS, "0"],
-                     ["powercfg", "/setactive", "SCHEME_CURRENT"]):
-            subprocess.run(args, creationflags=subprocess.CREATE_NO_WINDOW)
-        print("Lid setting changed: closing the lid while plugged in now does nothing.\n")
+    plugged, percent = power_status()
+    if percent is None:
+        row(True, "This computer has no battery to run out")
+    elif plugged:
+        row(True, f"The charger is connected (battery {percent}%)")
+    else:
+        row(False, f"The charger is not connected (battery {percent}%)", "Plug in the charger.")
 
-    print("Agent Babysitter - ready to leave?\n")
-    hook_python = hook_interpreter(default_settings_path())
-    row(bool(hook_python), "Connected to Claude Code",
-        "run: python babysitter.py install-hooks  (then open a NEW Claude Code session)")
+    lid = lid_action_plugged_in()
+    if percent is not None:
+        if lid == 0:
+            row(True, "Closing the lid won't stop the work (while plugged in)")
+        else:
+            what = {1: "sleep", 2: "hibernate", 3: "shut down"}.get(lid, "probably sleep")
+            row(False, f"Closing the lid will make the laptop {what}",
+                "Change this setting with: python babysitter.py check --fix-lid",
+                ("Fix it", fix_lid_setting))
 
+    if internet_works(cfg):
+        row(True, "The internet works")
+    else:
+        row(False, "The internet or the alert service can't be reached", "Check your Wi-Fi.",
+            ("Open Wi-Fi settings", lambda: os.startfile("ms-settings:network-status")))
+
+    if windows_restart_waiting():
+        row(False, "Windows is waiting to restart",
+            "Save your work and restart before you start a long task.",
+            ("Open Windows Update", lambda: os.startfile("ms-settings:windowsupdate")))
+    else:
+        row(True, "Windows is not waiting to restart")
+
+    if hook_interpreter(default_settings_path()):
+        row(True, "Babysitter is connected to Claude Code")
+    else:
+        row(False, "Babysitter is not connected to Claude Code",
+            "Run: python babysitter.py install-hooks  (then open a NEW Claude Code session)")
     if (Path.home() / ".gemini").is_dir():
         try:
             connected = ANTIGRAVITY_NAME in load_settings(ANTIGRAVITY_HOOKS)
         except (OSError, ValueError):
             connected = False
-        row(connected, "Connected to Antigravity", "run: python babysitter.py install-hooks")
-    row(None, f"Watch CPU/network activity is {'ON' if cfg['watch_activity'] else 'OFF'}")
+        row(True if connected else None,
+            f"Babysitter is {'' if connected else 'not '}connected to Antigravity's own agent",
+            "" if connected else "Only needed if you use it. Run: python babysitter.py install-hooks")
+
+    if PAUSED.exists() and babysitter_pid():
+        row(False, "Keeping the PC awake is paused",
+            'Right-click the tray icon and untick "Allow sleep (pause)".')
+
+    sessions = active_sessions()
+    for s in sessions:
+        if s.get("waiting"):
+            row(False, f"{s.get('project')}: Claude asked for your permission",
+                "Answer it before you go. Already answered? Then this disappears after the step ends.")
+    if not sessions:
+        row(None, "No agent is working right now", "Start your task first, then check again.")
+    elif babysitter_pid():
+        row(True, "Working now: " + ", ".join(str(s.get("project")) for s in sessions))
+    else:
+        row(False, "An agent is working, but Babysitter is not running",
+            "The PC may sleep. Click Start.", ("Start", start_background))
 
     if cfg["ntfy_topic"]:
-        try:
-            fetch_commands(cfg, "1s")
-            row(True, f"Phone alerts on, internet OK (topic {cfg['ntfy_topic']})")
-        except Exception:  # noqa: BLE001
-            row(False, "Phone alerts on, but ntfy can't be reached", "check the Wi-Fi / internet")
+        row(True, "Phone alerts are on")
     else:
-        row(False, "Phone alerts are off", "run: python babysitter.py setup-phone")
+        row(None, "Phone alerts are off", "You won't get a message if the work stops. "
+            "Run: python babysitter.py setup-phone")
+    return rows
 
-    plugged, percent = power_status()
-    if percent is None:
-        row(True, "Desktop PC (no battery)")
-    else:
-        row(bool(plugged), f"Charger {'plugged in' if plugged else 'NOT plugged in'} (battery {percent}%)",
-            "plug in the charger")
 
-    lid = lid_action_plugged_in()
-    if percent is None:
-        pass
-    elif lid == 0:
-        row(True, "Closing the lid won't put the laptop to sleep (while plugged in)")
-    else:
-        what = {1: "sleep", 2: "hibernate", 3: "shut down"}.get(lid, "probably sleep")
-        row(False, f"Closing the lid will make the laptop {what}",
-            "leave the lid OPEN, or run: python babysitter.py check --fix-lid")
-
-    tray_python = hook_python or sys.executable  # the Python that actually shows the icon
-    tray_ok = subprocess.run([tray_python, "-c", "import pystray, PIL"], capture_output=True,
-                             creationflags=subprocess.CREATE_NO_WINDOW).returncode == 0
-    row(tray_ok if cfg["tray"] else None,
-        "Tray icon available" if tray_ok else "Tray icon libraries missing",
-        f'run: & "{tray_python}" -m pip install --user pystray pillow')
-
-    row(None, f"Auto-resume after a crash is {'ON' if cfg['auto_resume'] else 'OFF'}"
-        + ("" if cfg["auto_resume"] else "  (turn on: python babysitter.py set auto_resume on)"))
-
+def check(fix_lid: bool) -> None:
+    """Pre-departure checklist in the terminal."""
+    if fix_lid:
+        fix_lid_setting()
+        print("Lid setting changed: closing the lid while plugged in now does nothing.\n")
+    print("Agent Babysitter - can I leave now?\n")
+    rows = departure_checks()
+    for r in rows:
+        print({True: "[ OK ]", False: "[FIX ]", None: "[NOTE]"}[r["ok"]], r["text"])
+        if r["fix"]:
+            print(f"         -> {r['fix']}")
+    cfg = load_config()
+    if cfg["tray"]:  # ask the Python that actually shows the icon
+        python = hook_interpreter(default_settings_path()) or sys.executable
+        if subprocess.run([python, "-c", "import pystray, PIL"], capture_output=True,
+                          creationflags=subprocess.CREATE_NO_WINDOW).returncode:
+            print(f'[NOTE] Tray icon libraries are missing\n         -> run: & "{python}" -m pip install '
+                  "--user pystray pillow")
     print()
-    if problems:
-        print(f"{problems} thing(s) to fix before you leave.")
-    else:
-        print("All good. Start your task in Claude Code, check the tray icon turns green, then go.")
+    problems = sum(r["ok"] is False for r in rows)
+    print(f"NOT YET: {problems} thing(s) to fix before you leave." if problems
+          else "YES, you can leave. No problems found." if active_sessions()
+          else "READY. No problems found. Start your task, then go.")
+
+
+def check_window() -> None:
+    """The "Can I leave now?" window: one big green or red answer, and the reasons."""
+    import queue
+    import tkinter as tk
+
+    green, red, grey = "#1f7a43", "#b3261e", "#5f6368"
+    root = tk.Tk()
+    root.title("Agent Babysitter")
+    root.configure(bg="white")
+    root.resizable(False, False)
+    root.attributes("-topmost", True)
+    banner = tk.Label(root, fg="white", font=("Segoe UI", 20, "bold"), width=30, pady=20)
+    banner.pack(fill="x")
+    body = tk.Frame(root, bg="white", padx=20, pady=12)
+    body.pack(fill="x")
+    results: queue.Queue = queue.Queue()
+
+    def work() -> None:  # in the background, so the window doesn't freeze without internet
+        try:
+            results.put(departure_checks())
+        except Exception as e:  # noqa: BLE001 - never show green after a failed check
+            log(f"Check failed: {e!r}")
+            results.put([{"ok": False, "text": "The check itself failed",
+                          "fix": f"See {LOGFILE}", "button": None}])
+
+    def refresh() -> None:
+        again.configure(state="disabled")
+        banner.configure(text="Checking...", bg=grey)
+        threading.Thread(target=work, daemon=True).start()
+        root.after(100, wait)
+
+    def wait() -> None:
+        try:
+            show(results.get_nowait())
+        except queue.Empty:
+            root.after(100, wait)
+
+    def press(action) -> None:
+        try:
+            action()
+        except OSError as e:
+            log(f"Could not open the fix: {e!r}")
+        refresh()
+
+    def show(rows: list[dict]) -> None:
+        for child in body.winfo_children():
+            child.destroy()
+        problems = sum(r["ok"] is False for r in rows)
+        if problems:
+            banner.configure(bg=red, text=f"Not yet: {problems} thing{'s' * (problems > 1)} to fix")
+        elif active_sessions():
+            banner.configure(bg=green, text="Yes, you can leave")
+        else:
+            banner.configure(bg=green, text="Ready: start your task")
+        for r in sorted(rows, key=lambda r: {False: 0, None: 1, True: 2}[r["ok"]]):
+            mark, color = {True: ("\u2714", green), False: ("\u2716", red), None: ("i", grey)}[r["ok"]]
+            line = tk.Frame(body, bg="white", pady=4)
+            line.pack(fill="x")
+            tk.Label(line, text=mark, fg=color, bg="white", width=2,
+                     font=("Segoe UI", 12, "bold")).pack(side="left", anchor="n")
+            words = tk.Frame(line, bg="white")
+            words.pack(side="left", fill="x", expand=True)
+            tk.Label(words, text=r["text"], bg="white", font=("Segoe UI", 11), anchor="w",
+                     justify="left", wraplength=400).pack(fill="x")
+            if r["button"]:
+                text, action = r["button"]
+                tk.Button(line, text=text, command=lambda a=action: press(a)).pack(side="right", padx=4)
+            if r["fix"] and not (r["button"] and r["button"][0] == "Fix it"):
+                tk.Label(words, text=r["fix"], bg="white", fg=grey, font=("Segoe UI", 9), anchor="w",
+                         justify="left", wraplength=400).pack(fill="x")
+        again.configure(state="normal")
+
+    tk.Label(root, text="This checks for common problems. Claude may still stop to ask you a question.",
+             bg="white", fg=grey, font=("Segoe UI", 9), padx=20).pack(fill="x")
+    buttons = tk.Frame(root, bg="white", pady=14)
+    buttons.pack()
+    again = tk.Button(buttons, text="Check again", width=14, command=refresh)
+    again.pack(side="left", padx=4)
+    tk.Button(buttons, text="Close", width=14, command=root.destroy).pack(side="left", padx=4)
+    root.bind("<Escape>", lambda event: root.destroy())
+    refresh()
+    root.focus_force()
+    root.mainloop()
 
 
 # --------------------------------------------------------------------------- main
@@ -1455,6 +1625,7 @@ def main(argv: list[str] | None = None) -> None:
     c = sub.add_parser("check", help="checklist before you leave the computer")
     c.add_argument("--fix-lid", action="store_true",
                    help="make closing the lid do nothing while plugged in")
+    c.add_argument("--window", action="store_true", help="show the answer in a window")
 
     st = sub.add_parser("set", help="change a setting, e.g. set auto_resume on")
     st.add_argument("key", choices=list(DEFAULT_CONFIG))
@@ -1494,7 +1665,10 @@ def main(argv: list[str] | None = None) -> None:
     elif args.cmd == "setup-phone":
         setup_phone(args.topic)
     elif args.cmd == "check":
-        check(args.fix_lid)
+        if args.window:
+            check_window()
+        else:
+            check(args.fix_lid)
     elif args.cmd == "set":
         set_setting(args.key, args.value)
     elif args.cmd == "test-notify":

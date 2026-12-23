@@ -82,21 +82,22 @@ To also continue the chats you have open in VS Code or Antigravity, turn this on
 
 To choose which folders the list offers: `python babysitter.py set away_projects "C:\path\one;C:\path\two"`. This works with Claude only, not Antigravity's own agent.
 
-## Before you leave the computer
+## Can I leave now?
+
+Start your task, then right-click the tray icon and choose **Can I leave now?** A window gives one answer:
+
+- **Green:** no problems found, you can go
+- **Red:** something could stop the work, with the reason and how to fix it
+
+It checks the charger, the laptop lid, the internet, a waiting Windows restart, the connection to Claude Code, and whether Claude has asked for your permission.
+
+It can't know the future: Claude may still stop later to ask you a question. With phone alerts on, you get a message when that happens.
+
+The same check in the terminal:
 
 ```powershell
 python babysitter.py check
 ```
-
-```
-[ OK ] Connected to Claude Code
-[ OK ] Phone alerts on, internet OK
-[FIX ] Charger NOT plugged in            -> plug in the charger
-[FIX ] Closing the lid will make the laptop sleep
-[ OK ] Tray icon available
-```
-
-Fix anything marked `[FIX ]`, start your task in Claude Code, check the tray icon is **green**, then go.
 
 ## Phone alerts
 
