@@ -23,6 +23,7 @@ if errorlevel 1 echo        Could not install them. Everything else still works,
 echo  [2/4] Connecting to Claude Code...
 python babysitter.py install-hooks
 if errorlevel 1 goto :failed
+python babysitter.py desktop-icon on
 
 echo.
 echo  [3/4] Phone alerts...
@@ -38,6 +39,7 @@ echo.
 python babysitter.py check
 echo.
 echo  Done. Open a NEW Claude Code session so it picks up the change.
+echo  To see the status and settings, double-click "Agent Babysitter" on your desktop.
 echo.
 pause
 exit /b 0

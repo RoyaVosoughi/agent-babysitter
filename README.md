@@ -8,6 +8,7 @@ Give Claude Code a long task, then walk away. Agent Babysitter:
 - **sends alerts to your phone** when the task finishes, Claude needs permission, gets stuck, crashes, the internet drops, or the laptop is unplugged or low on battery
 - **answers "Status" from your phone** with what the agent is doing
 - **can restart Claude** if it closes in the middle of a task (optional)
+- has a **desktop icon** that opens its window, with the status and settings
 - shows a **tray icon** while it works: green = keeping awake, grey = idle, orange = paused
 
 > **Early test version.** Please read "Before you install".
@@ -32,10 +33,13 @@ Give Claude Code a long task, then walk away. Agent Babysitter:
 3. Double-click **`install.bat`**. It:
    - installs the tray icon libraries
    - connects to Claude Code
+   - adds an **Agent Babysitter** icon to your desktop
    - turns on phone alerts and sends a test alert
    - runs the checklist
 4. On your phone, open **ntfy**, tap **+**, and subscribe to the topic name the installer shows.
 5. Open a **new** Claude Code session.
+
+From then on, double-click the **Agent Babysitter** icon on your desktop to see the status and change the settings.
 
 For the Persian version, double-click **`install-fa.bat`** instead. It opens an installer window in Persian.
 
@@ -135,7 +139,7 @@ Auto-resume is off by default because it would also restart a task you closed on
 
 ## Language
 
-The tray menu, the windows and the phone alerts are available in English and Persian (فارسی). Right-click the tray icon and choose **Language**, or run:
+The tray menu, the windows and the phone alerts are available in English and Persian (فارسی). Choose the language in the main window (desktop icon) or in the tray menu, or run:
 
 ```powershell
 python babysitter.py set language fa   # or: en
@@ -144,6 +148,10 @@ python babysitter.py set language fa   # or: en
 Text in the terminal is always in English, because Windows terminals don't show right-to-left text properly.
 
 ## Settings
+
+Double-click the **Agent Babysitter** icon on your desktop for the main settings. To remove or restore the icon: `python babysitter.py desktop-icon off` (or `on`).
+
+All settings are also available in the terminal:
 
 ```powershell
 python babysitter.py set notify_after_minutes 10
@@ -171,4 +179,5 @@ Files are in `~\.agent-babysitter\`: `config.json`, `babysitter.log`.
 - [x] Crash detection + optional auto-resume, internet-drop alert
 - [x] Tray icon, installer, pre-departure check
 - [x] Persian version
+- [x] Desktop icon and main window
 - [ ] Ideas: single `.exe` (no Python needed), support for other agents (Cursor, Codex), Mac version

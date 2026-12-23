@@ -19,6 +19,7 @@ How it works
 
 Commands
 --------
+  python babysitter.py app               the main window (what the desktop icon opens)
   python babysitter.py check [--fix-lid] is everything ready before I leave?
   python babysitter.py check --window    the same, as a green or red window
   python babysitter.py status            what is being watched right now
@@ -55,7 +56,7 @@ from ctypes import wintypes
 from datetime import datetime
 from pathlib import Path
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 
 HOME = Path(os.environ.get("AGENT_BABYSITTER_HOME", Path.home() / ".agent-babysitter"))
 SESSIONS = HOME / "sessions"
@@ -66,6 +67,7 @@ MANUAL = HOME / "keep-awake.json"   # exists while the manual "keep awake" switc
 TAKEOVER = HOME / "takeover"        # a newer babysitter asks the running one to leave
 PAUSED = HOME / "paused"            # exists while keep-awake is paused from the tray
 AWAY = HOME / "away.json"           # exists while "I'm away" is on
+STATE = HOME / "state.json"         # what the background process is doing, for the main window
 
 POLL_SECONDS = 10           # how often the background process checks
 IDLE_EXIT_SECONDS = 120     # exit after being idle this long (auto mode)
@@ -99,6 +101,7 @@ RESUME_PROMPT = (
 SCRIPT = Path(__file__).resolve()
 # Claude Code runs this installed copy, so the project folder can be renamed or moved freely.
 APP_SCRIPT = HOME / "app" / "babysitter.py"
+APP_ICON = APP_SCRIPT.with_name("icon.ico")
 HOOK_MARKER = "babysitter.py"
 
 # --------------------------------------------------------------------------- language
@@ -251,7 +254,32 @@ PERSIAN = {
     "You won't get a message if the work stops. Run: python babysitter.py setup-phone":
         "اگر کار متوقف شود پیامی نمی‌گیرید. برای روشن کردن، فایل install-fa.bat را دوباره اجرا کنید.",
 
+    # main window
+    "Open Agent Babysitter": "باز کردن Agent Babysitter",
+    "Agent Babysitter - Status and settings": "Agent Babysitter - وضعیت و تنظیمات",
+    "Your PC stays awake": "کامپیوتر بیدار می‌ماند",
+    "Your PC may sleep": "کامپیوتر ممکن است بخوابد",
+    "Ready": "آماده",
+    "It keeps the PC awake by itself when an agent starts working.":
+        "وقتی یک ایجنت شروع به کار کند، برنامه خودش کامپیوتر را بیدار نگه می‌دارد.",
+    "Connect": "وصل کردن",
+    "Settings": "تنظیمات",
+    "Start with Windows": "اجرا همراه با ویندوز",
+    "Also stay awake during downloads, renders and other heavy work":
+        "هنگام دانلود، رندر و کارهای سنگین دیگر هم بیدار بماند",
+    "Restart Claude once if it closes in the middle of a task":
+        "اگر Claude وسط کار بسته شد، یک بار دوباره اجرا شود",
+    "Turn on phone alerts": "روشن کردن هشدارهای گوشی",
+    "In the ntfy app on your phone, tap + and enter this name:":
+        "در برنامهٔ ntfy روی گوشی، دکمهٔ + را بزنید و این نام را وارد کنید:",
+    "That did not work": "انجام نشد",
+
     # setup window
+    "Icon on the desktop": "آیکون روی دسکتاپ",
+    "Could not add the desktop icon. Everything else still works.":
+        "آیکون روی دسکتاپ ساخته نشد. بقیهٔ برنامه بدون آن هم کار می‌کند.",
+    "To open the app later, double-click its icon on the desktop.":
+        "برای باز کردن برنامه، روی آیکون آن در دسکتاپ دو بار کلیک کنید.",
     "Agent Babysitter - Install": "نصب Agent Babysitter",
     "Installing...": "در حال نصب...",
     "Installed": "نصب شد",
@@ -668,6 +696,7 @@ def pick_project() -> None:
     folders = recent_projects()
     root = tk.Tk()
     root.title(t("Agent Babysitter - I'm away"))
+    use_app_icon(root)
     root.attributes("-topmost", True)
     tk.Label(root, text=rtl(t("Which project do you want to work on from your phone?")),
              padx=16, pady=10).pack()
@@ -1010,6 +1039,11 @@ def open_check_window() -> None:
                      creationflags=subprocess.CREATE_NO_WINDOW)
 
 
+def open_app_window() -> None:
+    subprocess.Popen([sys.executable, str(SCRIPT), "app"], cwd=str(HOME),
+                     creationflags=subprocess.CREATE_NO_WINDOW)
+
+
 def make_tray(state: dict):
     """Create the tray icon, or None if the tray libraries aren't installed."""
     try:
@@ -1066,6 +1100,7 @@ def make_tray(state: dict):
                                 checked=lambda item: language() == code)
 
     menu = pystray.Menu(
+        pystray.MenuItem(text("Open Agent Babysitter"), lambda icon, item: open_app_window()),
         pystray.MenuItem(text("Can I leave now?"), can_i_leave),
         pystray.MenuItem(text("Status"), show_status, default=True),
         pystray.MenuItem(text("I'm away - choose a project..."), choose_project),
@@ -1259,6 +1294,7 @@ def monitor_loop(watch: list[str], auto_exit: bool, state: dict, icon) -> None:
             else:
                 state["text"] = t("idle")
             update_tray(icon, state)
+            write_state([s.get("project", "?") for s in sessions] + other if want_awake else [])
 
             if busy:
                 idle_since = None
@@ -1273,8 +1309,35 @@ def monitor_loop(watch: list[str], auto_exit: bool, state: dict, icon) -> None:
         set_keep_awake(False)
         state["awake"] = False
         PAUSED.unlink(missing_ok=True)
+        STATE.unlink(missing_ok=True)
         if icon is not None:
             icon.stop()
+
+
+def write_state(reasons: list[str]) -> None:
+    """Tell the main window why the PC is being kept awake (empty = it isn't)."""
+    try:
+        STATE.write_text(json.dumps({"awake_for": reasons}), encoding="utf-8")
+    except OSError as e:
+        log(f"Could not write {STATE.name}: {e!r}")
+
+
+def awake_reasons() -> list[str]:
+    """Why the PC is being kept awake right now, as far as the main window can tell."""
+    if not babysitter_pid() or PAUSED.exists():
+        return []
+    # Read the switches directly: the background process only updates its file every few seconds.
+    reasons = [str(s.get("project", "?")) for s in active_sessions()]
+    if load_away():
+        reasons.append("away mode")
+    if manual_until() is not None:
+        reasons.append("switched on by you")
+    try:
+        reported = json.loads(STATE.read_text(encoding="utf-8"))["awake_for"]
+    except (OSError, ValueError, KeyError, TypeError):
+        reported = []
+    watched = [w.strip() for w in str(load_config()["watch_programs"]).split(",")]
+    return reasons + [r for r in reported if r == "computer activity" or r in watched]
 
 
 def start_background(permanent: bool = False) -> None:
@@ -1510,6 +1573,76 @@ def set_autostart(on: bool) -> None:
     print(f"Start with Windows: {'on' if on else 'off'}")
 
 
+# --------------------------------------------------------------------------- desktop icon
+
+def desktop_shortcut() -> Path:
+    folder = ctypes.create_unicode_buffer(wintypes.MAX_PATH)
+    # Ask Windows: with OneDrive, the desktop is often not in the user's own folder.
+    if ctypes.windll.shell32.SHGetFolderPathW(None, 0x10, None, 0, folder):  # CSIDL_DESKTOPDIRECTORY
+        raise OSError("Windows did not say where the desktop is")
+    return Path(folder.value) / "Agent Babysitter.lnk"
+
+
+def create_shortcut(link: Path, target: Path, arguments: str, icon: Path) -> None:
+    """Write a .lnk file with the Windows API. (The usual scripting way, WScript.Shell,
+    breaks paths with Persian letters, for example in the user name.)"""
+    ole32 = ctypes.OleDLL("ole32")  # raises OSError when a call fails
+
+    def guid(text: str):
+        return ctypes.create_string_buffer(uuid.UUID(text).bytes_le, 16)
+
+    def call(obj, index: int, *args) -> None:
+        """Call method number `index` of a COM object."""
+        table = ctypes.cast(obj, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+        kinds = [ctypes.c_wchar_p if isinstance(a, str) else ctypes.c_int if isinstance(a, int)
+                 else ctypes.c_void_p for a in args]
+        ctypes.WINFUNCTYPE(ctypes.HRESULT, ctypes.c_void_p, *kinds)(table[index])(obj, *args)
+
+    def release(obj) -> None:
+        table = ctypes.cast(obj, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+        ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(table[2])(obj)
+
+    ole32.CoInitialize(None)
+    try:
+        shell_link, file = ctypes.c_void_p(), ctypes.c_void_p()
+        ole32.CoCreateInstance(guid("00021401-0000-0000-c000-000000000046"), None, 1,
+                               guid("000214f9-0000-0000-c000-000000000046"), ctypes.byref(shell_link))
+        try:
+            call(shell_link, 20, str(target))                 # SetPath
+            call(shell_link, 11, arguments)                   # SetArguments
+            call(shell_link, 9, str(HOME))                    # SetWorkingDirectory
+            call(shell_link, 7, "Status and settings")        # SetDescription
+            if icon.is_file():
+                call(shell_link, 17, str(icon), 0)            # SetIconLocation
+            call(shell_link, 0, guid("0000010b-0000-0000-c000-000000000046"),
+                 ctypes.byref(file))                          # QueryInterface: IPersistFile
+            try:
+                call(file, 6, str(link), 1)                   # Save
+            finally:
+                release(file)
+        finally:
+            release(shell_link)
+    finally:
+        ole32.CoUninitialize()
+
+
+def set_desktop_icon(on: bool) -> bool:
+    """Add or remove the desktop icon. Returns False if that failed; never raises."""
+    try:
+        link = desktop_shortcut()
+        if on:
+            pythonw = Path(sys.executable).with_name("pythonw.exe")
+            create_shortcut(link, pythonw, f'"{APP_SCRIPT}" app', APP_ICON)
+        else:
+            link.unlink(missing_ok=True)
+    except OSError as e:
+        log(f"Desktop icon failed: {e!r}")
+        print("Could not change the desktop icon. Everything else still works.")
+        return False
+    print("Desktop icon: " + ("added" if on else "removed"))
+    return True
+
+
 HOOK_EVENTS = {
     "UserPromptSubmit": "start",    # you sent a prompt -> agent starts working
     "PostToolUse": "ping",          # agent used a tool -> still working
@@ -1525,7 +1658,9 @@ def hook_command(action: str) -> str:
     # the prompt in every project. So check that it exists first, and do nothing if it doesn't.
     code = ("import os,sys,runpy;p=sys.argv[1];sys.argv=sys.argv[1:];"
             "os.path.isfile(p) and runpy.run_path(p,run_name='__main__')")
-    return f'"{Path(sys.executable).as_posix()}" -c "{code}" "{APP_SCRIPT.as_posix()}" hook {action}'
+    # Always python.exe: the main window runs in pythonw.exe, which is not meant for hooks.
+    python = Path(sys.executable).with_name("python.exe")
+    return f'"{python.as_posix()}" -c "{code}" "{APP_SCRIPT.as_posix()}" hook {action}'
 
 
 def default_settings_path() -> Path:
@@ -1567,6 +1702,8 @@ def install_hooks(path: Path, uninstall: bool = False) -> None:
         if SCRIPT != APP_SCRIPT.resolve():
             APP_SCRIPT.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(SCRIPT, APP_SCRIPT)
+            if SCRIPT.with_name(APP_ICON.name).is_file():
+                shutil.copy2(SCRIPT.with_name(APP_ICON.name), APP_ICON)
         hooks = settings.setdefault("hooks", {})
         for event, action in HOOK_EVENTS.items():
             group = {"hooks": [{"type": "command", "command": hook_command(action), "timeout": 10}]}
@@ -1580,6 +1717,7 @@ def install_hooks(path: Path, uninstall: bool = False) -> None:
             away_off()
             set_autostart(False)
             set_manual(False)
+            set_desktop_icon(False)
 
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
@@ -1802,6 +1940,7 @@ def check_window() -> None:
     side, other_side, anchor = ("right", "left", "e") if right else ("left", "right", "w")
     root = tk.Tk()
     root.title("Agent Babysitter")
+    use_app_icon(root)
     root.configure(bg="white")
     root.resizable(False, False)
     root.attributes("-topmost", True)
@@ -1884,6 +2023,240 @@ def check_window() -> None:
     root.mainloop()
 
 
+# --------------------------------------------------------------------------- main window
+
+APP_TITLE = "Agent Babysitter - Status and settings"
+
+
+def use_app_icon(root) -> None:
+    """Show our icon, not Python's, in the window and on the taskbar."""
+    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("AgentBabysitter")
+    icon = SCRIPT.with_name(APP_ICON.name)
+    if icon.is_file():
+        root.iconbitmap(default=str(icon))
+
+
+def first_app_window() -> bool:
+    """False if the main window is already open or opening. Windows frees the name on exit."""
+    k32.CreateMutexW.restype = wintypes.HANDLE
+    k32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+    k32.CreateMutexW(None, False, "AgentBabysitterMainWindow")
+    return ctypes.get_last_error() != 183  # ERROR_ALREADY_EXISTS
+
+
+def show_open_app_window() -> bool:
+    """If the main window is already open, bring it to the front."""
+    user32 = ctypes.WinDLL("user32")
+    user32.FindWindowW.restype = wintypes.HWND
+    user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+    for title in (APP_TITLE, PERSIAN[APP_TITLE]):
+        if window := user32.FindWindowW("TkTopLevel", title):
+            user32.ShowWindow(wintypes.HWND(window), 9)  # SW_RESTORE
+            user32.SetForegroundWindow(wintypes.HWND(window))
+            return True
+    return False
+
+
+def app_window() -> None:
+    """The main window, opened from the desktop icon: status, main actions and settings."""
+    import tkinter as tk
+    from tkinter import messagebox
+
+    if not first_app_window():
+        for _ in range(50):  # the other one may still be starting
+            if show_open_app_window():
+                return
+            time.sleep(0.1)
+        return
+    green, orange, grey, red = "#1f7a43", "#a85b00", "#5f6368", "#b3261e"
+    normal, small, bold = ("Segoe UI", 11), ("Segoe UI", 9), ("Segoe UI", 12, "bold")
+    root = tk.Tk()
+    use_app_icon(root)
+    root.configure(bg="white")
+    root.resizable(False, False)
+    updaters: list = []  # functions that bring the window up to date
+
+    def failed(kind, error, trace) -> None:  # there is no terminal to show errors in
+        log(f"Main window error: {error!r}")
+        messagebox.showerror("Agent Babysitter", rtl(f"{t('That did not work')}: {error}"))
+
+    root.report_callback_exception = failed
+
+    def refresh() -> None:
+        for update in updaters:
+            update()
+
+    def tick() -> None:
+        try:
+            refresh()
+        finally:
+            root.after(2000, tick)
+
+    def build() -> None:
+        """Fill the window; called again when the language changes."""
+        updaters.clear()
+        for child in root.winfo_children():
+            child.destroy()
+        right = language() == "fa"
+        side, anchor = ("right", "e") if right else ("left", "w")
+        root.title(t(APP_TITLE))
+
+        def wrapped(widget: tk.Label, text: str, font: tuple, **options) -> None:
+            widget.configure(text=rtl_wrap(text, font, 440), font=font, justify=side,
+                             wraplength=0 if right else 440, **options)
+
+        def label(parent, text: str, font: tuple = normal, color: str = "black") -> tk.Label:
+            widget = tk.Label(parent, bg=parent["bg"], fg=color, anchor=anchor, pady=2)
+            wrapped(widget, text, font)
+            widget.pack(fill="x")
+            return widget
+
+        def button(parent, text: str, action, width: int = 0) -> tk.Button:
+            return tk.Button(parent, text=rtl(text), font=("Segoe UI", 10), width=width,
+                             command=lambda: (action(), refresh()))
+
+        banner = tk.Label(root, fg="white", font=("Segoe UI", 20, "bold"), width=30)
+        banner.pack(fill="x", ipady=12)
+        body = tk.Frame(root, bg="white", padx=24, pady=12)
+        body.pack(fill="both")
+        detail = label(body, "", normal, grey)
+
+        def update_status() -> None:
+            reasons = awake_reasons()
+            if PAUSED.exists() and babysitter_pid():
+                color, title = orange, t("Your PC may sleep")
+                text = (t("Keeping the PC awake is paused") + ". "
+                        + t('Right-click the tray icon and untick "Allow sleep (pause)".'))
+            elif reasons:
+                color, title = green, t("Your PC stays awake")
+                text = ", ".join(t(r) if r in PERSIAN else r for r in reasons)
+            else:
+                color, title = grey, t("Ready")
+                text = t("It keeps the PC awake by itself when an agent starts working.")
+            banner.configure(text=title, bg=color)
+            wrapped(detail, text, normal)
+
+        updaters.append(update_status)
+
+        if not hook_interpreter(default_settings_path()):
+            label(body, t("Babysitter is not connected to Claude Code"), normal, red)
+
+            def connect() -> None:
+                install_hooks(default_settings_path())
+                build()
+
+            button(body, t("Connect"), connect, 14).pack(anchor=anchor)
+
+        actions = tk.Frame(body, bg="white", pady=10)
+        actions.pack(fill="x")
+        button(actions, t("Can I leave now?"), open_check_window, 20).pack(side=side)
+
+        def away() -> None:
+            if load_away():
+                away_off()
+            else:
+                subprocess.Popen([sys.executable, str(SCRIPT), "away", "on"], cwd=str(HOME),
+                                 creationflags=subprocess.CREATE_NO_WINDOW)
+
+        away_button = button(actions, "", away, 30)
+        away_button.pack(side=side, padx=8)
+        updaters.append(lambda: away_button.configure(text=rtl(
+            t("Turn OFF away mode") if load_away() else t("I'm away - choose a project..."))))
+
+        label(body, t("Settings"), bold)
+
+        def switch(text: str, read, write) -> None:
+            value = tk.BooleanVar(root)
+            # The words are a separate label, so that in Persian the box can be on the right.
+            line = tk.Frame(body, bg="white")
+            line.pack(fill="x")
+
+            def changed() -> None:
+                try:
+                    write(value.get())
+                finally:
+                    refresh()  # shows what is really set, also after an error
+
+            box = tk.Checkbutton(line, variable=value, command=changed, bg="white",
+                                 activebackground="white")
+            box.pack(side=side)
+            words = tk.Label(line, text=rtl(text), font=normal, bg="white")
+            words.pack(side=side)
+            words.bind("<Button-1>", lambda event: box.invoke())
+            updaters.append(lambda: value.set(read()))
+
+        def keep_awake(on: bool) -> None:
+            set_manual(on)
+            if on:
+                start_background()
+
+        def setting(key: str):
+            return lambda: cfg_bool(key), lambda on: save_config({**load_config(), key: on})
+
+        switch(t("Keep awake now"), lambda: manual_until() is not None, keep_awake)
+        if APP_SCRIPT.is_file():
+            switch(t("Start with Windows"), autostart_enabled, set_autostart)
+        switch(t("Also stay awake during downloads, renders and other heavy work"),
+               *setting("watch_activity"))
+        switch(t("Restart Claude once if it closes in the middle of a task"), *setting("auto_resume"))
+
+        label(body, "", small)
+        label(body, t("Phone alerts"), bold)
+        topic = load_config()["ntfy_topic"]
+        if topic:
+            label(body, t("In the ntfy app on your phone, tap + and enter this name:"))
+            line = tk.Frame(body, bg="white", pady=4)
+            line.pack(fill="x")
+            name = tk.Entry(line, width=26, font=("Consolas", 12), justify="center")
+            name.insert(0, topic)
+            name.configure(state="readonly")
+            name.pack(side=side)
+
+            def copy() -> None:
+                root.clipboard_clear()
+                root.clipboard_append(topic)
+
+            def test() -> None:
+                wrapped(result, "...", small, fg=grey)
+                root.update_idletasks()
+                ok = send_test()
+                wrapped(result, t("Sent! Check your phone.") if ok
+                        else t("Sending failed. Check your internet connection."), small,
+                        fg=green if ok else red)
+
+            button(line, t("Copy"), copy).pack(side=side, padx=6)
+            button(line, t("Send a test alert"), test).pack(side=side)
+            result = label(body, t("Keep this name private. Anyone who knows it can read your alerts."),
+                           small, grey)
+        else:
+            def turn_on() -> None:
+                setup_phone(None)
+                build()
+
+            button(body, t("Turn on phone alerts"), turn_on).pack(anchor=anchor, pady=4)
+
+        languages = tk.Frame(body, bg="white", pady=8)
+        languages.pack(fill="x")
+        tk.Label(languages, text="Language / زبان", font=normal, bg="white").pack(side=side)
+        chosen = tk.StringVar(root, language())
+
+        def choose_language() -> None:
+            save_config({**load_config(), "language": chosen.get()})
+            root.after_idle(build)  # not now: this would remove the button being clicked
+
+        for code, text in LANGUAGES.items():
+            tk.Radiobutton(languages, text=text, value=code, variable=chosen, font=normal, bg="white",
+                           activebackground="white", command=choose_language).pack(side=side, padx=4)
+        languages.variable = chosen  # Tk forgets the choice if Python deletes the variable
+        refresh()
+
+    build()
+    root.bind("<Escape>", lambda event: root.destroy())
+    root.after(2000, tick)
+    root.focus_force()
+    root.mainloop()
+
+
 # --------------------------------------------------------------------------- graphical installer
 
 def setup_window(lang: str | None) -> None:
@@ -1899,6 +2272,7 @@ def setup_window(lang: str | None) -> None:
     normal, small = ("Segoe UI", 11), ("Segoe UI", 9)
     root = tk.Tk()
     root.title(t("Agent Babysitter - Install"))
+    use_app_icon(root)
     root.configure(bg="white")
     root.resizable(False, False)
     banner = tk.Label(root, text=t("Installing..."), bg=grey, fg="white",
@@ -1931,6 +2305,7 @@ def setup_window(lang: str | None) -> None:
             results.put(("tray", pip.returncode == 0))
             install_hooks(default_settings_path())
             results.put(("hooks", True))
+            results.put(("icon", set_desktop_icon(True)))
             setup_phone(None)
             results.put(("done", True))
         except Exception as e:  # noqa: BLE001 - show every failure in the window
@@ -1950,6 +2325,11 @@ def setup_window(lang: str | None) -> None:
                 label(t("Could not install the tray icon. Everything else still works."), color=grey)
         elif step == "hooks":
             done(t("Connection to Claude Code"))
+        elif step == "icon":
+            if value:
+                done(t("Icon on the desktop"))
+            else:
+                label(t("Could not add the desktop icon. Everything else still works."), color=grey)
         elif step == "done":
             done(t("Phone alerts"))
             banner.configure(text=t("Installed"), bg=green)
@@ -1996,6 +2376,8 @@ def setup_window(lang: str | None) -> None:
         result = tk.Label(body, bg="white", font=normal)
         result.pack()
         label(t("Last step: open a NEW Claude Code session."), ("Segoe UI", 12, "bold"))
+        if desktop_shortcut().exists():
+            label(t("To open the app later, double-click its icon on the desktop."))
         buttons = tk.Frame(body, bg="white", pady=8)
         buttons.pack()
         tk.Button(buttons, text=rtl(t("Can I leave now?")), width=20,
@@ -2052,6 +2434,10 @@ def main(argv: list[str] | None = None) -> None:
     sp = sub.add_parser("setup-phone", help="turn on phone alerts (ntfy app)")
     sp.add_argument("--topic", help="use this ntfy topic instead of a random one")
 
+    sub.add_parser("app", help="open the main window")
+    di = sub.add_parser("desktop-icon", help="add or remove the icon on the desktop")
+    di.add_argument("value", choices=["on", "off"])
+
     c = sub.add_parser("check", help="checklist before you leave the computer")
     c.add_argument("--fix-lid", action="store_true",
                    help="make closing the lid do nothing while plugged in")
@@ -2094,6 +2480,12 @@ def main(argv: list[str] | None = None) -> None:
         install_hooks(args.settings, uninstall=True)
     elif args.cmd == "setup":
         setup_window(args.language)
+    elif args.cmd == "app":
+        app_window()
+    elif args.cmd == "desktop-icon":
+        if args.value == "on" and not APP_SCRIPT.is_file():
+            sys.exit("Run install-hooks first.")
+        set_desktop_icon(args.value == "on")
     elif args.cmd == "setup-phone":
         setup_phone(args.topic)
     elif args.cmd == "check":
