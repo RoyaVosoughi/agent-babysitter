@@ -1,0 +1,61 @@
+# Tests the published installer on new, temporary Windows computers without Python.
+name: Test installer
+on:
+  workflow_dispatch:
+  release:
+    types: [published]
+permissions:
+  contents: read
+env:
+  URL: https://github.com/${{ github.repository }}/releases/latest/download/AgentBabysitter-Setup.exe
+jobs:
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Remove Python
+        shell: pwsh
+        run: |
+          $folders = Get-Command python, python3, py, pythonw -All -ErrorAction SilentlyContinue |
+              ForEach-Object { Split-Path $_.Source } | Sort-Object -Unique
+          $folders
+          $keep = $env:PATH -split ";" | Where-Object { $_ -and $folders -notcontains $_.TrimEnd("\") }
+          "PATH=$($keep -join ';')" >> $env:GITHUB_ENV
+          Remove-Item C:\hostedtoolcache\windows\Python, C:\Windows\py.exe, C:\Windows\pyw.exe -Recurse -Force -ErrorAction SilentlyContinue
+          exit 0
+      - name: Download, install, use, update, uninstall
+        shell: pwsh
+        run: |
+          curl.exe -sSfL -o "$env:RUNNER_TEMP\setup.exe" $env:URL
+          (Get-FileHash "$env:RUNNER_TEMP\setup.exe").Hash
+          $env:KEEP_COPY = "$env:RUNNER_TEMP\installed"
+          ./installer/test-install.ps1 -Setup "$env:RUNNER_TEMP\setup.exe"
+      - uses: actions/upload-artifact@v4
+        if: matrix.os == 'windows-2025'
+        with:
+          name: installed
+          path: ${{ runner.temp }}/installed
+          retention-days: 1
+  antivirus:
+    needs: windows
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: installed
+          path: installed
+      - name: Scan with ClamAV
+        run: |
+          curl -sSfL -o setup.exe "$URL"
+          sudo apt-get update -qq && sudo apt-get install -y -qq clamav > /dev/null
+          sudo systemctl stop clamav-freshclam || true
+          sudo freshclam --quiet
+          clamscan --version
+          clamscan --infected --recursive setup.exe installed
