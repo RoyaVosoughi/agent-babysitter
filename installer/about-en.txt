@@ -1,0 +1,11 @@
+﻿Before you install
+
+- Agent Babysitter keeps your PC awake while an AI agent works, and can send alerts to your phone.
+
+- It connects itself to Claude Code by changing its settings (.claude\settings.json in your user folder). Your settings are backed up first. It then works in all your projects.
+
+- If you use Antigravity, it connects to that too.
+
+- Phone alerts go through the public ntfy.sh service. They include your project folder name and short step descriptions.
+
+- To remove it: Windows Settings > Apps > Installed apps > Agent Babysitter > Uninstall.

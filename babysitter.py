@@ -56,7 +56,7 @@ from ctypes import wintypes
 from datetime import datetime
 from pathlib import Path
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 
 HOME = Path(os.environ.get("AGENT_BABYSITTER_HOME", Path.home() / ".agent-babysitter"))
 SESSIONS = HOME / "sessions"
@@ -102,7 +102,29 @@ SCRIPT = Path(__file__).resolve()
 # Claude Code runs this installed copy, so the project folder can be renamed or moved freely.
 APP_SCRIPT = HOME / "app" / "babysitter.py"
 APP_ICON = APP_SCRIPT.with_name("icon.ico")
-HOOK_MARKER = "babysitter.py"
+
+# The .exe version (see installer/) has Python inside it. It has two programs: one for windows
+# and the tray, and one for Claude Code's hooks and the terminal, because only that kind of
+# program can read what the hooks send.
+FROZEN = getattr(sys, "frozen", False)
+WINDOW_EXE = Path(sys.executable).with_name("AgentBabysitter.exe")
+CLI_EXE = Path(sys.executable).with_name("babysitter-cli.exe")
+if FROZEN:
+    APP_ICON = SCRIPT.with_name("icon.ico")
+
+HOOK_MARKERS = ("babysitter.py", CLI_EXE.name)
+
+
+def installed() -> bool:
+    return FROZEN or APP_SCRIPT.is_file()
+
+
+def window_command(*args: str, script: Path = SCRIPT) -> list[str]:
+    """The command that runs this app without a black terminal window."""
+    if FROZEN:
+        return [str(WINDOW_EXE), *args]
+    pythonw = Path(sys.executable).with_name("pythonw.exe")
+    return [str(pythonw if pythonw.exists() else sys.executable), str(script), *args]
 
 # --------------------------------------------------------------------------- language
 # Everything shown in the tray, in windows and on the phone goes through t(). The terminal
@@ -232,12 +254,12 @@ PERSIAN = {
     "Windows is not waiting to restart": "ویندوز منتظر راه‌اندازی دوباره نیست",
     "Babysitter is connected to Claude Code": "برنامه به Claude Code وصل است",
     "Babysitter is not connected to Claude Code": "برنامه به Claude Code وصل نیست",
-    "Run: python babysitter.py install-hooks  (then open a NEW Claude Code session)":
-        "فایل install-fa.bat را دوباره اجرا کنید و بعد یک گفتگوی جدید در Claude Code باز کنید.",
+    "Open Agent Babysitter, click Connect, then open a NEW Claude Code session.":
+        "برنامه را باز کنید، دکمهٔ «وصل کردن» را بزنید و بعد یک گفتگوی جدید در Claude Code باز کنید.",
     "Babysitter is connected to Antigravity's own agent": "برنامه به ایجنت خودِ Antigravity وصل است",
     "Babysitter is not connected to Antigravity's own agent": "برنامه به ایجنت خودِ Antigravity وصل نیست",
-    "Only needed if you use it. Run: python babysitter.py install-hooks":
-        "فقط اگر از آن استفاده می‌کنید لازم است. فایل install-fa.bat را دوباره اجرا کنید.",
+    "Only needed if you use it. To connect it, install Agent Babysitter again.":
+        "فقط اگر از آن استفاده می‌کنید لازم است. برای وصل کردن، برنامه را دوباره نصب کنید.",
     "Keeping the PC awake is paused": "بیدار نگه داشتن کامپیوتر موقتاً متوقف شده است",
     'Right-click the tray icon and untick "Allow sleep (pause)".':
         "روی آیکون برنامه کنار ساعت راست‌کلیک کنید و تیک «اجازهٔ خواب (توقف موقت)» را بردارید.",
@@ -251,8 +273,8 @@ PERSIAN = {
     "The PC may sleep. Click Start.": "ممکن است کامپیوتر بخوابد. دکمهٔ «شروع» را بزنید.",
     "Phone alerts are on": "هشدارهای گوشی روشن است",
     "Phone alerts are off": "هشدارهای گوشی خاموش است",
-    "You won't get a message if the work stops. Run: python babysitter.py setup-phone":
-        "اگر کار متوقف شود پیامی نمی‌گیرید. برای روشن کردن، فایل install-fa.bat را دوباره اجرا کنید.",
+    "You won't get a message if the work stops. Open Agent Babysitter to turn them on.":
+        "اگر کار متوقف شود پیامی نمی‌گیرید. برای روشن کردن، برنامه را باز کنید.",
 
     # main window
     "Open Agent Babysitter": "باز کردن Agent Babysitter",
@@ -1035,12 +1057,12 @@ TRAY_COLORS = {"awake": "#2e9d57", "idle": "#8a8a8a", "paused": "#e08a1e"}
 
 def open_check_window() -> None:
     # A separate process: a window can't share a thread with the tray icon.
-    subprocess.Popen([sys.executable, str(SCRIPT), "check", "--window"], cwd=str(HOME),
+    subprocess.Popen(window_command("check", "--window"), cwd=str(HOME),
                      creationflags=subprocess.CREATE_NO_WINDOW)
 
 
 def open_app_window() -> None:
-    subprocess.Popen([sys.executable, str(SCRIPT), "app"], cwd=str(HOME),
+    subprocess.Popen(window_command("app"), cwd=str(HOME),
                      creationflags=subprocess.CREATE_NO_WINDOW)
 
 
@@ -1074,7 +1096,7 @@ def make_tray(state: dict):
     def choose_project(icon, item):
         # A separate process: the picker window can't share a thread with the tray icon.
         state["paused"] = False
-        subprocess.Popen([sys.executable, str(SCRIPT), "away", "on"], cwd=str(HOME),
+        subprocess.Popen(window_command("away", "on"), cwd=str(HOME),
                          creationflags=subprocess.CREATE_NO_WINDOW)
 
     def stop_away(icon, item):
@@ -1314,6 +1336,28 @@ def monitor_loop(watch: list[str], auto_exit: bool, state: dict, icon) -> None:
             icon.stop()
 
 
+def stop_background() -> None:
+    """Ask the background process to close, and wait for it (used by the .exe installer)."""
+    if babysitter_pid():
+        TAKEOVER.write_text("0")
+        for _ in range(100):
+            if not babysitter_pid():
+                break
+            time.sleep(0.25)
+        TAKEOVER.unlink(missing_ok=True)
+    print("Babysitter is still running" if babysitter_pid() else "Babysitter is not running")
+
+
+def finish_install() -> None:
+    """The .exe installer runs this after copying the files, also when updating."""
+    install_hooks(default_settings_path())
+    set_desktop_icon(True)
+    if autostart_enabled():
+        set_autostart(True)  # an older version may have been in another place
+    elif active_sessions():
+        start_background()
+
+
 def write_state(reasons: list[str]) -> None:
     """Tell the main window why the PC is being kept awake (empty = it isn't)."""
     try:
@@ -1345,12 +1389,10 @@ def start_background(permanent: bool = False) -> None:
     there is nothing to do, and isn't started if one is already running."""
     if babysitter_pid() and not permanent:
         return
-    exe = Path(sys.executable)
-    pythonw = exe.with_name("pythonw.exe")
     flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
     subprocess.Popen(
-        [str(pythonw if pythonw.exists() else exe), str(APP_SCRIPT if permanent else SCRIPT), "run",
-         *([] if permanent else ["--auto-exit"])],
+        window_command("run", *([] if permanent else ["--auto-exit"]),
+                       script=APP_SCRIPT if permanent else SCRIPT),
         creationflags=flags, close_fds=True,
         cwd=str(HOME),  # don't hold a project folder open, which would stop it being renamed
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -1521,12 +1563,14 @@ def install_antigravity(uninstall: bool = False) -> None:
     if not uninstall:
         # A small .cmd file avoids quoting problems with the way Windows runs hook commands.
         # Its paths avoid the user name, which cmd can't read if it is in Persian, for example.
-        python = str(Path(sys.executable).with_name("python.exe")).replace(
+        exe = str(CLI_EXE if FROZEN else Path(sys.executable).with_name("python.exe")).replace(
             str(Path.home()), "%USERPROFILE%")
+        command = (f'if exist "{exe}" "{exe}"' if FROZEN else
+                   f'if exist "%~dp0{APP_SCRIPT.name}" "{exe}" "%~dp0{APP_SCRIPT.name}"')
         ANTIGRAVITY_WRAPPER.parent.mkdir(parents=True, exist_ok=True)
         ANTIGRAVITY_WRAPPER.write_text(
             "@echo off\n"
-            f'if exist "%~dp0{APP_SCRIPT.name}" "{python}" "%~dp0{APP_SCRIPT.name}" antigravity %1\n',
+            f"{command} antigravity %1\n",
             encoding="mbcs", errors="replace")
         path = str(ANTIGRAVITY_WRAPPER)
         path = f'"{path}"' if " " in path else path
@@ -1561,11 +1605,11 @@ def autostart_enabled() -> bool:
 def set_autostart(on: bool) -> None:
     import winreg
     if on:
-        if not APP_SCRIPT.is_file():
+        if not installed():
             sys.exit("Run install-hooks first.")
-        pythonw = Path(sys.executable).with_name("pythonw.exe")
+        command = subprocess.list2cmdline(window_command("run", script=APP_SCRIPT))
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
-            winreg.SetValueEx(key, RUN_NAME, 0, winreg.REG_SZ, f'"{pythonw}" "{APP_SCRIPT}" run')
+            winreg.SetValueEx(key, RUN_NAME, 0, winreg.REG_SZ, command)
         start_background(permanent=True)
     elif autostart_enabled():
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
@@ -1631,8 +1675,8 @@ def set_desktop_icon(on: bool) -> bool:
     try:
         link = desktop_shortcut()
         if on:
-            pythonw = Path(sys.executable).with_name("pythonw.exe")
-            create_shortcut(link, pythonw, f'"{APP_SCRIPT}" app', APP_ICON)
+            exe, *arguments = window_command("app", script=APP_SCRIPT)
+            create_shortcut(link, Path(exe), subprocess.list2cmdline(arguments), APP_ICON)
         else:
             link.unlink(missing_ok=True)
     except OSError as e:
@@ -1653,6 +1697,8 @@ HOOK_EVENTS = {
 
 
 def hook_command(action: str) -> str:
+    if FROZEN:
+        return f'"{CLI_EXE.as_posix()}" hook {action}'
     # Forward slashes work in both cmd and Git Bash, which Claude Code may use for hooks.
     # If the script is missing, Python would exit with code 2, which makes Claude Code BLOCK
     # the prompt in every project. So check that it exists first, and do nothing if it doesn't.
@@ -1679,7 +1725,8 @@ def remove_our_hooks(settings: dict) -> None:
     for event in list(hooks):
         groups = []
         for group in hooks[event]:
-            kept = [h for h in group.get("hooks", []) if HOOK_MARKER not in h.get("command", "")]
+            kept = [h for h in group.get("hooks", []) if not any(
+                m in h.get("command", "") for m in HOOK_MARKERS)]
             if kept:
                 groups.append({**group, "hooks": kept})
         if groups:
@@ -1699,7 +1746,7 @@ def install_hooks(path: Path, uninstall: bool = False) -> None:
 
     remove_our_hooks(settings)  # avoids duplicates when installing twice
     if not uninstall:
-        if SCRIPT != APP_SCRIPT.resolve():
+        if not FROZEN and SCRIPT != APP_SCRIPT.resolve():
             APP_SCRIPT.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(SCRIPT, APP_SCRIPT)
             if SCRIPT.with_name(APP_ICON.name).is_file():
@@ -1727,9 +1774,9 @@ def install_hooks(path: Path, uninstall: bool = False) -> None:
 
 
 def hook_interpreter(path: Path) -> str | None:
-    """The Python the installed hooks run with (it may differ from the one you type
-    'python' to get). None if any hook is missing."""
-    if not APP_SCRIPT.is_file():
+    """The program the installed hooks run with (for Python, it may differ from the one you
+    type 'python' to get). None if any hook is missing."""
+    if not installed():
         return None
     try:
         hooks = load_settings(path).get("hooks", {})
@@ -1737,7 +1784,7 @@ def hook_interpreter(path: Path) -> str | None:
         return None
     exe = None
     for event, action in HOOK_EVENTS.items():
-        tail = f'"{APP_SCRIPT.as_posix()}" hook {action}'
+        tail = f'"{(CLI_EXE if FROZEN else APP_SCRIPT).as_posix()}" hook {action}'
         found = [h.get("command", "") for g in hooks.get(event, []) for h in g.get("hooks", [])
                  if h.get("command", "").endswith(tail)]
         if not found:
@@ -1866,7 +1913,7 @@ def departure_checks() -> list[dict]:
         row(True, t("Babysitter is connected to Claude Code"))
     else:
         row(False, t("Babysitter is not connected to Claude Code"),
-            t("Run: python babysitter.py install-hooks  (then open a NEW Claude Code session)"))
+            t("Open Agent Babysitter, click Connect, then open a NEW Claude Code session."))
     if (Path.home() / ".gemini").is_dir():
         try:
             connected = ANTIGRAVITY_NAME in load_settings(ANTIGRAVITY_HOOKS)
@@ -1875,7 +1922,7 @@ def departure_checks() -> list[dict]:
         row(True if connected else None,
             t("Babysitter is connected to Antigravity's own agent") if connected
             else t("Babysitter is not connected to Antigravity's own agent"),
-            "" if connected else t("Only needed if you use it. Run: python babysitter.py install-hooks"))
+            "" if connected else t("Only needed if you use it. To connect it, install Agent Babysitter again."))
 
     if PAUSED.exists() and babysitter_pid():
         row(False, t("Keeping the PC awake is paused"),
@@ -1898,8 +1945,8 @@ def departure_checks() -> list[dict]:
     if cfg["ntfy_topic"]:
         row(True, t("Phone alerts are on"))
     else:
-        row(None, t("Phone alerts are off"), t("You won't get a message if the work stops. "
-                                            "Run: python babysitter.py setup-phone"))
+        row(None, t("Phone alerts are off"), t(
+            "You won't get a message if the work stops. Open Agent Babysitter to turn them on."))
     return rows
 
 
@@ -1917,7 +1964,7 @@ def check(fix_lid: bool) -> None:
         if r["fix"]:
             print(f"         -> {r['fix']}")
     cfg = load_config()
-    if cfg["tray"]:  # ask the Python that actually shows the icon
+    if cfg["tray"] and not FROZEN:  # ask the Python that actually shows the icon
         python = hook_interpreter(default_settings_path()) or sys.executable
         if subprocess.run([python, "-c", "import pystray, PIL"], capture_output=True,
                           creationflags=subprocess.CREATE_NO_WINDOW).returncode:
@@ -2155,7 +2202,7 @@ def app_window() -> None:
             if load_away():
                 away_off()
             else:
-                subprocess.Popen([sys.executable, str(SCRIPT), "away", "on"], cwd=str(HOME),
+                subprocess.Popen(window_command("away", "on"), cwd=str(HOME),
                                  creationflags=subprocess.CREATE_NO_WINDOW)
 
         away_button = button(actions, "", away, 30)
@@ -2194,7 +2241,7 @@ def app_window() -> None:
             return lambda: cfg_bool(key), lambda on: save_config({**load_config(), key: on})
 
         switch(t("Keep awake now"), lambda: manual_until() is not None, keep_awake)
-        if APP_SCRIPT.is_file():
+        if installed():
             switch(t("Start with Windows"), autostart_enabled, set_autostart)
         switch(t("Also stay awake during downloads, renders and other heavy work"),
                *setting("watch_activity"))
@@ -2297,12 +2344,13 @@ def setup_window(lang: str | None) -> None:
 
     def work() -> None:
         try:
-            pip = subprocess.run([sys.executable, "-m", "pip", "install", "--user", "--quiet",
-                                  "--disable-pip-version-check", "pystray", "pillow"],
-                                 capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
-            if pip.returncode:
-                log(f"Tray libraries not installed: {pip.stderr.decode(errors='replace')[-500:]}")
-            results.put(("tray", pip.returncode == 0))
+            if not FROZEN:  # the .exe version already contains them
+                pip = subprocess.run([sys.executable, "-m", "pip", "install", "--user", "--quiet",
+                                      "--disable-pip-version-check", "pystray", "pillow"],
+                                     capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
+                if pip.returncode:
+                    log(f"Tray libraries not installed: {pip.stderr.decode(errors='replace')[-500:]}")
+                results.put(("tray", pip.returncode == 0))
             install_hooks(default_settings_path())
             results.put(("hooks", True))
             results.put(("icon", set_desktop_icon(True)))
@@ -2435,6 +2483,8 @@ def main(argv: list[str] | None = None) -> None:
     sp.add_argument("--topic", help="use this ntfy topic instead of a random one")
 
     sub.add_parser("app", help="open the main window")
+    sub.add_parser("stop", help="close the background process")
+    sub.add_parser("finish-install", help="(used by the .exe installer)")
     di = sub.add_parser("desktop-icon", help="add or remove the icon on the desktop")
     di.add_argument("value", choices=["on", "off"])
 
@@ -2480,10 +2530,14 @@ def main(argv: list[str] | None = None) -> None:
         install_hooks(args.settings, uninstall=True)
     elif args.cmd == "setup":
         setup_window(args.language)
+    elif args.cmd == "stop":
+        stop_background()
+    elif args.cmd == "finish-install":
+        finish_install()
     elif args.cmd == "app":
         app_window()
     elif args.cmd == "desktop-icon":
-        if args.value == "on" and not APP_SCRIPT.is_file():
+        if args.value == "on" and not installed():
             sys.exit("Run install-hooks first.")
         set_desktop_icon(args.value == "on")
     elif args.cmd == "setup-phone":

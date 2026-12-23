@@ -15,8 +15,7 @@ Give Claude Code a long task, then walk away. Agent Babysitter:
 
 ## What you need
 
-- Windows
-- [Python](https://www.python.org/downloads/) 3.10 or newer (tick "Add python.exe to PATH" while installing)
+- Windows 10 or 11 (64-bit)
 - [Claude Code](https://claude.com/claude-code)
 - Optional: the free **ntfy** app on your phone, for alerts
 
@@ -24,9 +23,22 @@ Give Claude Code a long task, then walk away. Agent Babysitter:
 
 - It changes your Claude Code settings (`~\.claude\settings.json`) and runs in **all** your projects. Your settings are backed up first.
 - Alerts are sent through the public ntfy.sh service. They include your project folder name and short step descriptions.
-- `uninstall.bat` disconnects it again.
+- You can uninstall it at any time, see [Uninstall](#uninstall).
 
 ## Install
+
+1. Download **[AgentBabysitter-Setup.exe](https://github.com/RoyaVosoughi/agent-babysitter/releases/latest/download/AgentBabysitter-Setup.exe)**.
+2. Double-click it, choose English or Persian, and follow the steps. You don't need Python or an administrator password.
+3. In the window that opens, connect your phone (optional).
+4. Open a **new** Claude Code session.
+
+**If Windows shows a blue "Windows protected your PC" window:** the installer is not signed with a paid certificate, so Windows doesn't know it. If you downloaded it from this page and trust it, click **More info**, then **Run anyway**.
+
+From then on, double-click the **Agent Babysitter** icon on your desktop to see the status and change the settings.
+
+### Install with Python instead
+
+For people who already have [Python](https://www.python.org/downloads/) 3.10 or newer:
 
 1. On this GitHub page, click **Code**, then **Download ZIP**.
 2. Unzip it.
@@ -39,11 +51,22 @@ Give Claude Code a long task, then walk away. Agent Babysitter:
 4. On your phone, open **ntfy**, tap **+**, and subscribe to the topic name the installer shows.
 5. Open a **new** Claude Code session.
 
-From then on, double-click the **Agent Babysitter** icon on your desktop to see the status and change the settings.
-
 For the Persian version, double-click **`install-fa.bat`** instead. It opens an installer window in Persian.
 
-To remove it, double-click **`uninstall.bat`**.
+### Uninstall
+
+- Installed with the `.exe`: Windows **Settings > Apps > Installed apps > Agent Babysitter > Uninstall**.
+- Installed with Python: double-click **`uninstall.bat`**.
+
+Your settings and log stay in `~\.agent-babysitter`. Delete that folder to remove them.
+
+### Commands
+
+The commands on this page start with `python babysitter.py`. With the `.exe` version, use this instead:
+
+```powershell
+& "$env:LOCALAPPDATA\Programs\AgentBabysitter\babysitter-cli.exe" status
+```
 
 ## Control Claude from your phone
 
@@ -55,9 +78,7 @@ This uses Claude Code's own **Remote Control** feature (a paid Claude plan is ne
 
 Type `/remote-control` again to disconnect. Keep the computer on and your editor or terminal open.
 
-Babysitter covers **every** Claude Code project on the PC. Claude Code runs an installed copy in `~\.agent-babysitter\app\`, so you can rename or move this folder. After changing `babysitter.py`, run `python babysitter.py install-hooks` again to update that copy.
-
-To remove it, double-click **`uninstall.bat`**.
+Babysitter covers **every** Claude Code project on the PC. With the Python version, Claude Code runs an installed copy in `~\.agent-babysitter\app\`, so you can rename or move this folder. After changing `babysitter.py`, run `python babysitter.py install-hooks` again to update that copy.
 
 ## Antigravity
 
@@ -171,6 +192,17 @@ Files are in `~\.agent-babysitter\`: `config.json`, `babysitter.log`.
 - **If the internet drops,** Claude Code retries by itself. If it gives up, you get the "Internet was down" alert, but the babysitter can't type into an open session to continue it.
 - Windows only.
 
+## Build the installer
+
+Install [Inno Setup 6](https://jrsoftware.org/isinfo.php), then:
+
+```powershell
+pip install pyinstaller pystray pillow
+powershell -ExecutionPolicy Bypass -File installer\build.ps1
+```
+
+The result is `dist\AgentBabysitter-Setup.exe`. It contains Python, [pystray](https://github.com/moses-palmer/pystray) (LGPL-3.0) and [Pillow](https://github.com/python-pillow/Pillow).
+
 ## Roadmap
 
 - [x] Keep awake while Claude Code works
@@ -180,4 +212,5 @@ Files are in `~\.agent-babysitter\`: `config.json`, `babysitter.log`.
 - [x] Tray icon, installer, pre-departure check
 - [x] Persian version
 - [x] Desktop icon and main window
-- [ ] Ideas: single `.exe` (no Python needed), support for other agents (Cursor, Codex), Mac version
+- [x] Installer (`.exe`), no Python needed
+- [ ] Ideas: support for other agents (Cursor, Codex), Mac version
