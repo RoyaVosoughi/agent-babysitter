@@ -56,7 +56,7 @@ from ctypes import wintypes
 from datetime import datetime
 from pathlib import Path
 
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 
 HOME = Path(os.environ.get("AGENT_BABYSITTER_HOME", Path.home() / ".agent-babysitter"))
 SESSIONS = HOME / "sessions"
@@ -1667,7 +1667,8 @@ def create_shortcut(link: Path, target: Path, arguments: str, icon: Path) -> Non
         finally:
             release(shell_link)
     finally:
-        ole32.CoUninitialize()
+        # Not through `ole32`: this returns nothing, which OleDLL could mistake for an error.
+        ctypes.windll.ole32.CoUninitialize()
 
 
 def set_desktop_icon(on: bool) -> bool:

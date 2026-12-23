@@ -57,5 +57,6 @@ Test-Step "Claude settings are as before" {
     $now = Get-Content $settings -Raw | ConvertFrom-Json
     $now.model -eq "opus" -and -not $now.hooks
 }
+Test-Step "no errors in the log" { -not (Select-String -Path "$data\babysitter.log" -Pattern "failed|error" -Quiet) }
 if (Test-Path "$data\babysitter.log") { Write-Host "--- log"; Get-Content "$data\babysitter.log" }
 if ($failed) { throw "$failed step(s) failed" }
