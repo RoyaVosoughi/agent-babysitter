@@ -13,7 +13,11 @@ function Wait-For([scriptblock]$Check, [int]$Seconds = 25) {
     return $false
 }
 function Invoke-Setup([string]$File, [string[]]$More) {
-    (Start-Process $File -ArgumentList (@("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART") + $More) -Wait -PassThru).ExitCode
+    # Not -Wait: that would also wait for the app, which the installer leaves running.
+    $process = Start-Process $File -ArgumentList (@("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART") + $More) -PassThru
+    $null = $process.Handle  # without this, PowerShell loses the exit code
+    if (-not $process.WaitForExit(120000)) { $process.Kill(); throw "The installer did not finish in 2 minutes" }
+    $process.ExitCode
 }
 $app = "$env:LOCALAPPDATA\Programs\AgentBabysitter"
 $cli = "$app\babysitter-cli.exe"
