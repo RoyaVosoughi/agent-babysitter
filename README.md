@@ -107,9 +107,15 @@ Right-click the tray icon, choose **I'm away - choose a project...** and pick on
 
 The first time for each project, the window asks two questions. Answer `y` to both.
 
-To also continue the chats you have open in VS Code or Antigravity, turn this on once: in the Claude panel type `/`, then **Enable Remote Control for all sessions**. Keep the editor open.
-
 To choose which folders the list offers: `python babysitter.py set away_projects "C:\path\one;C:\path\two"`. This works with Claude only, not Antigravity's own agent.
+
+### Continue your open chats
+
+While away mode is on, Babysitter turns on Claude Code's **Enable Remote Control for all sessions**, so the Claude chats you have open (for example in VS Code or Antigravity) appear in the phone app. Leave them open. Turning away mode off puts the setting back. These chats are then [stored on Anthropic's servers](https://code.claude.com/docs/en/remote-control). To switch this off: `python babysitter.py set away_share_chats off`
+
+### See your screen from the phone
+
+Set up [Chrome Remote Desktop](https://remotedesktop.google.com/access) once, and turn on phone alerts. While away mode is on, each alert has an **Open my screen** button. **Can I leave now?** turns red if Chrome Remote Desktop is installed but not running.
 
 ## Can I leave now?
 

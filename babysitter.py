@@ -56,7 +56,7 @@ from ctypes import wintypes
 from datetime import datetime
 from pathlib import Path
 
-VERSION = "0.5.0"
+VERSION = "0.5.2"
 
 HOME = Path(os.environ.get("AGENT_BABYSITTER_HOME", Path.home() / ".agent-babysitter"))
 SESSIONS = HOME / "sessions"
@@ -77,6 +77,7 @@ ACTIVITY_START_SECONDS = 60  # CPU/network must stay busy this long to count
 OFFLINE_ALERT_SECONDS = 60  # report internet outages at least this long
 
 DEFAULT_CONFIG = {
+    "away_share_chats": True,       # in away mode, show open Claude chats in the phone app
     "language": "en",               # "en" or "fa" (Persian): tray, windows and phone alerts
     "ntfy_server": "https://ntfy.sh",
     "ntfy_topic": "",               # empty = phone alerts off
@@ -133,6 +134,13 @@ def window_command(*args: str, script: Path = SCRIPT) -> list[str]:
 LANGUAGES = {"en": "English", "fa": "فارسی"}
 
 PERSIAN = {
+    "Your open Claude chats are there too.": "گفتگوهای باز Claude هم آنجا هستند.",
+    "Open my screen": "صفحهٔ کامپیوترم",
+    "Chrome Remote Desktop is running: you can open your screen from the phone":
+        "Chrome Remote Desktop روشن است: می‌توانید صفحهٔ کامپیوتر را از گوشی ببینید",
+    "Chrome Remote Desktop is not running": "Chrome Remote Desktop روشن نیست",
+    "You can't open your screen from the phone. Restart the computer, then check again.":
+        "صفحهٔ کامپیوتر را از گوشی نمی‌توانید ببینید. کامپیوتر را Restart کنید و دوباره بررسی کنید.",
     # tray icon
     "Can I leave now?": "الان می‌توانم بروم؟",
     "Status": "وضعیت",
@@ -698,6 +706,54 @@ def tend_away(away: dict, online: bool) -> None:
         save_away(away)
 
 
+# Claude Code's own "Enable Remote Control for all sessions" switch. The editor extensions watch
+# this file, so chats that are already open connect too.
+SHARE_KEY = "remoteControlAtStartup"
+SHARE_BEFORE = HOME / "remote-before.json"  # what the switch was before away mode turned it on
+
+
+def write_claude_settings(path: Path, settings: dict) -> None:
+    temp = path.with_name(path.name + ".babysitter-tmp")
+    temp.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
+    os.replace(temp, path)  # never leaves a half-written file
+
+
+def share_chats() -> bool:
+    """Turn the switch on, remembering how it was. False if the settings can't be changed."""
+    path = default_settings_path()
+    try:
+        settings = load_settings(path)
+        if settings.get(SHARE_KEY) is not True:
+            HOME.mkdir(parents=True, exist_ok=True)
+            SHARE_BEFORE.write_text(json.dumps({"value": settings.get(SHARE_KEY)}), encoding="utf-8")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            write_claude_settings(path, {**settings, SHARE_KEY: True})
+    except (OSError, ValueError, AttributeError) as e:
+        log(f"Couldn't connect open chats to the phone: {e!r}")
+        return False
+    return True
+
+
+def unshare_chats() -> None:
+    """Put the switch back, unless the user has changed it since."""
+    try:
+        before = json.loads(SHARE_BEFORE.read_text(encoding="utf-8"))["value"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return
+    path = default_settings_path()
+    try:
+        settings = load_settings(path)
+        if settings.get(SHARE_KEY) is True:
+            if before is None:
+                del settings[SHARE_KEY]
+            else:
+                settings[SHARE_KEY] = before
+            write_claude_settings(path, settings)
+        SHARE_BEFORE.unlink(missing_ok=True)
+    except (OSError, ValueError, AttributeError) as e:
+        log(f"Couldn't restore the Remote Control setting: {e!r}")
+
+
 def away_on(folder: str) -> str:
     """Start away mode for one project. Returns a message saying what happened."""
     exe = find_claude_exe()
@@ -707,14 +763,17 @@ def away_on(folder: str) -> str:
     name = Path(folder).name
     save_away({"since": time.time(),
                "servers": {folder: {"pid": start_server(exe, folder), "started": time.time()}}})
-    notify(t("Away mode on"), t("In the Claude app, open Code. Ready for: {name}", name=name),
-           tags=["house"])
+    message = t("In the Claude app, open Code. Ready for: {name}", name=name)
+    if load_config()["away_share_chats"] and share_chats():
+        message += "\n" + t("Your open Claude chats are there too.")
+    notify(t("Away mode on"), message, tags=["house"])
     return f"Away mode is on for {name}. If its window asks a question, type y and press Enter."
 
 
 def away_off() -> str:
     away = load_away()
     AWAY.unlink(missing_ok=True)
+    unshare_chats()
     for server in (away or {}).get("servers", {}).values():
         if server_alive(server.get("pid")):
             subprocess.run(["taskkill", "/T", "/F", "/PID", str(server["pid"])], capture_output=True,
@@ -902,6 +961,23 @@ def set_setting(key: str, value: str) -> None:
     print(f"{key} = {shown}")
 
 
+# --------------------------------------------------------------------------- remote screen
+
+SCREEN_URL = "https://remotedesktop.google.com/access"
+
+
+def screen_service_running() -> bool | None:
+    """Is Chrome Remote Desktop running? None means it isn't installed."""
+    try:
+        result = subprocess.run(["sc", "query", "chromoting"], capture_output=True, text=True,
+                                errors="replace", timeout=5, creationflags=subprocess.CREATE_NO_WINDOW)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode:  # 1060: there is no such service
+        return None
+    return bool(re.search(r"STATE\s*:\s*4\b", result.stdout))
+
+
 # --------------------------------------------------------------------------- phone alerts
 
 def command_topic(cfg: dict) -> str:
@@ -924,13 +1000,18 @@ def notify(title: str, message: str, high: bool = False, tags: list[str] | None 
         "topic": topic, "title": title, "message": message,
         "priority": 4 if high else 3, "tags": tags or [],
     }
+    actions = []
     if status_button:
         # Tapping "Status" on the phone posts "status" to the command topic;
         # the babysitter sees it and replies with a progress report.
-        payload["actions"] = [{
+        actions.append({
             "action": "http", "label": t("Status"), "url": f"{server}/{command_topic(cfg)}",
             "method": "POST", "body": "status", "clear": False,
-        }]
+        })
+    if AWAY.exists() and screen_service_running() is not None:
+        actions.append({"action": "view", "label": t("Open my screen"), "url": SCREEN_URL, "clear": False})
+    if actions:
+        payload["actions"] = actions
     req = urllib.request.Request(
         server + "/", data=json.dumps(payload).encode("utf-8"), method="POST",
         headers={"Content-Type": "application/json", "User-Agent": "agent-babysitter"},
@@ -1751,6 +1832,8 @@ def remove_our_hooks(settings: dict) -> None:
 
 
 def install_hooks(path: Path, uninstall: bool = False) -> None:
+    if uninstall and path == default_settings_path():
+        away_off()  # first: it changes the same file
     settings = load_settings(path)
     backup = path.with_name(path.name + ".babysitter-backup")
     if path.exists() and not backup.exists():  # keep the very first, untouched copy
@@ -1774,7 +1857,6 @@ def install_hooks(path: Path, uninstall: bool = False) -> None:
     if path == default_settings_path():  # not when testing with --settings
         install_antigravity(uninstall)
         if uninstall:
-            away_off()
             set_autostart(False)
             set_manual(False)
             set_desktop_icon(False)
@@ -1954,6 +2036,13 @@ def departure_checks() -> list[dict]:
     else:
         row(False, t("An agent is working, but Babysitter is not running"),
             t("The PC may sleep. Click Start."), (t("Start"), start_background))
+
+    screen = screen_service_running()
+    if screen:
+        row(True, t("Chrome Remote Desktop is running: you can open your screen from the phone"))
+    elif screen is False:
+        row(False, t("Chrome Remote Desktop is not running"),
+            t("You can't open your screen from the phone. Restart the computer, then check again."))
 
     if cfg["ntfy_topic"]:
         row(True, t("Phone alerts are on"))
